@@ -138,6 +138,8 @@ static void *thread_start(void *p) {
   free(p);
   uint64_t tls[128] = {0};
   set_tls(tls);
+  // Keep the sound going while the garbage collector uses all cores at this priority.
+  svcSetThreadPriority(CUR_THREAD_HANDLE, 0x2c);
   return start.fn(start.arg);
 }
 static int create(uint64_t *out, const Attr *a, void *(*fn)(void *),

@@ -3,18 +3,18 @@
 import argparse, hashlib, json, re, shutil, subprocess, sys, tarfile
 from pathlib import Path
 HERE = Path(__file__).resolve().parent
-sys.path.insert(0, str(HERE.parents[1] / 'eng/horizon'))
-from support import digest, git_source, read_mirrors
+sys.path.insert(0, str(HERE.parents[1] / 'eng'))
+from support import digest
 from fmod_imports import generate_imports
 p = argparse.ArgumentParser(description=__doc__)
 p.add_argument('--archive', required=True, type=Path)
 p.add_argument('--output', required=True, type=Path)
-p.add_argument('--source-mirrors', type=Path)
+p.add_argument('--loader', required=True, type=Path, help='The hl2_nx sources')
 a = p.parse_args()
 expected = 'e374d9d4e189281d3a24b6459614df48a24b9816c829fded449ec14b7b0baccb'
 if digest(a.archive) != expected: p.error('Expected the exact FMOD 1.10.14 Android SDK archive; other versions are incompatible')
 out = a.output.resolve()
-if out.exists(): p.error('Choose a new output directory')
+if out.exists(): shutil.rmtree(out)
 out.mkdir(parents=True)
 sdk = out / 'sdk'; sdk.mkdir()
 with tarfile.open(a.archive) as archive:
@@ -29,8 +29,7 @@ with tarfile.open(a.archive) as archive:
         with dest.open('xb') as stream: shutil.copyfileobj(archive.extractfile(member), stream)
 if not re.search(r'#define\s+FMOD_VERSION\s+0x00011014\b', (sdk / 'inc/fmod_common.h').read_text()): raise SystemExit('Wrong FMOD header version')
 if not re.search(r'#define\s+FMOD_OUTPUT_PLUGIN_VERSION\s+3\b', (sdk / 'inc/fmod_output.h').read_text()): raise SystemExit('Wrong output ABI')
-spec = {'url': 'https://github.com/NaGaa95/hl2_nx.git', 'revision': '41e045ea275fcfae906009f165a6635725e9a08f'}
-loader = git_source(spec, out / 'loader', read_mirrors(a.source_mirrors))
+loader = a.loader.resolve()
 s = (loader / 'source/so_util.c').read_text().replace('#include "config.h"', '').replace('#include "util.h"', 'int debugPrintf(const char*,...);').replace('#include "error.h"', 'void fatal_error(const char*,...) __attribute__((noreturn));')
 s = s.replace('envGetOwnProcessHandle()', 'probeProcessHandle()').replace('#include <switch.h>', '#include <switch.h>\nHandle probeProcessHandle(void);')
 needle = '  return 0;\n}\n\nvoid so_execute_init_array'
@@ -40,6 +39,6 @@ s = s.replace(needle, '  return missing;\n}\n\nvoid so_execute_init_array')
 shutil.copy2(loader / 'source/so_util.h', out / 'so_util.h')
 unknown = generate_imports(sdk, out, True)
 (out / 'build-manifest.json').write_text(json.dumps({'fmod_version': '1.10.14', 'output_api': 3,
-    'archive_sha256': expected, 'loader': spec, 'unsupported_android_imports': unknown,
+    'archive_sha256': expected, 'unsupported_android_imports': unknown,
     'sdk_files': {str(f.relative_to(sdk)): digest(f) for f in sdk.rglob('*') if f.is_file()}}, indent=2) + '\n')
 print(out)

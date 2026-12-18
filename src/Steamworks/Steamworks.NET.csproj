@@ -1,0 +1,11 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <AssemblyName>Steamworks.NET</AssemblyName>
+    <RootNamespace>Steamworks</RootNamespace>
+    <DebugType>none</DebugType>
+    <!-- The one of the library that comes with Everest: a mod may ask for it. -->
+    <AssemblyVersion>2024.8.0.0</AssemblyVersion>
+  </PropertyGroup>
+</Project>
