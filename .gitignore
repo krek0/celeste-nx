@@ -1,10 +1,6 @@
 # This repository contains original code, metadata and research only.
 /artifacts/
 /local/
-/roms/
-/fmod/
-/tested_config/
-/third_party/
 **/bin/
 **/obj/
 **/build/
@@ -33,7 +29,3 @@ __pycache__/
 .venv/
 *creds*
 *login.json
-
-# Horizon source builds
-/artifacts/
-**/__pycache__/

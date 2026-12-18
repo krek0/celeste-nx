@@ -1,11 +1,8 @@
 # syntax=docker/dockerfile:1
 
-# Only host tools enter the image. Mount a source checkout and caller-owned
-# inputs at runtime; generated installations must never become image layers.
+# The tools of the build. build.py mounts this folder and the files of the player when it runs: neither the game nor FMOD ever enters the image.
 FROM python@sha256:782412e85d0f0984994c290652577d4018aff08145c85b262bb63dc0c7522254 AS python
-COPY scripts/requirements.txt /tmp/requirements.txt
-RUN python -m pip install --no-cache-dir -r /tmp/requirements.txt \
-      pefile==2024.8.26 setuptools==80.9.0
+RUN python -m pip install --no-cache-dir dnfile==0.18.0 pyelftools==0.33 Mako==1.4.1 pefile==2024.8.26 setuptools==80.9.0
 
 FROM mcr.microsoft.com/dotnet/sdk@sha256:20387c6674c30e46def0cc8cb557bd2a69b35afdf18c19c3694638d0a90897e4 AS dotnet9
 FROM mcr.microsoft.com/dotnet/sdk@sha256:4ea6fe75dd36706bb6d8c3c293d4c4315840f5d76ea28ac97def77e3ec487fa5 AS dotnet10
@@ -14,16 +11,15 @@ FROM devkitpro/devkita64@sha256:1fc388c3a0d34bd2045a6dadcb1020e069d5f876a187fd70
 # Administrative privileges are used only to assemble the host toolchain.
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
-      bison bubblewrap build-essential ca-certificates clang cmake curl flex git \
+      bison build-essential ca-certificates clang cmake curl flex git \
       libcurl4-openssl-dev libicu-dev libkrb5-dev liblttng-ust-dev libnuma-dev \
       libssl-dev libunwind-dev lld llvm meson mono-devel ninja-build openjdk-17-jdk-headless \
-      patch pkg-config python3-mako util-linux zlib1g-dev \
+      patch pkg-config python3-mako squashfs-tools util-linux zlib1g-dev \
  && rm -rf /var/lib/apt/lists/*
 
 COPY --from=python /usr/local/ /usr/local/
 COPY --from=dotnet9 /usr/share/dotnet/ /usr/share/dotnet/
 COPY --from=dotnet10 /usr/share/dotnet/ /usr/share/dotnet/
-# The network-isolated installer intentionally exposes only /usr.
 RUN ln -s /usr/share/dotnet/dotnet /usr/bin/dotnet
 
 ARG BUILDER_UID=1000

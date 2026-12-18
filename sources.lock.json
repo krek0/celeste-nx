@@ -1,26 +1,70 @@
 {
-  "schema": 1,
-  "runtime_revision": "4a1e59e06fba330166a070eab784cc37a3232f6a",
+  "schema": 2,
   "repositories": {
-    "dotnet-switch": {
-      "url": "https://github.com/pixelomer/dotnet-switch.git",
-      "revision": "7ac67aa413cd368e6d8506ff7af5057fdbf897a4"
+    "coreclr": {
+      "url": "https://github.com/pixelomer/dotnet-runtime.git",
+      "revision": "4a1e59e06fba330166a070eab784cc37a3232f6a",
+      "patch": "coreclr.patch"
+    },
+    "FNA/lib/FNA3D": {
+      "url": "https://github.com/pixelomer/FNA3D.git",
+      "revision": "eb93f12216a4ee576a2fce8fc2bf138de74eec4e",
+      "patch": "fna3d.patch"
     },
     "FNA": {
       "url": "https://github.com/pixelomer/FNA.git",
-      "revision": "80e669afb5807cfdb3119f7b2e68c68f287239fc"
+      "revision": "80e669afb5807cfdb3119f7b2e68c68f287239fc",
+      "patch": "fna.patch"
+    },
+    "Everest/external/MonoMod": {
+      "url": "https://github.com/pixelomer/MonoMod.git",
+      "revision": "981dbdcccb4e4cbf122a9f0b2e08518fea0f5c34",
+      "patch": "monomod.patch"
     },
     "Everest": {
-      "url": "https://github.com/pixelomer/Everest.git",
-      "revision": "ca39ba705afd616fc7852e6f76f8a21af7013d97"
+      "url": "https://github.com/EverestAPI/Everest.git",
+      "revision": "23f5236f1d765e4c3736233f359b3583b73143db",
+      "patch": "everest.patch"
     },
     "SDL": {
       "url": "https://github.com/pixelomer/SDL.git",
-      "revision": "5b0a281f0b1b76084bae53f1ee5f78b6ef8be904"
+      "revision": "5b0a281f0b1b76084bae53f1ee5f78b6ef8be904",
+      "patch": "sdl.patch"
     },
     "lua": {
       "url": "https://github.com/NLua/lua.git",
       "revision": "995a493cbbcaadceab6b080cd23d8555e7747efa"
+    },
+    "hl2_nx": {
+      "url": "https://github.com/NaGaa95/hl2_nx.git",
+      "revision": "41e045ea275fcfae906009f165a6635725e9a08f"
     }
+  },
+  "mesa": {
+    "mesa-20.1.0-rc3.tar.xz": {
+      "url": "https://archive.mesa3d.org/older-versions/20.x/mesa-20.1.0-rc3.tar.xz",
+      "sha256": "c90b75ea34302ebde9b81b87c5642fa864c40fe9c4ad34ce0793170c1413168d"
+    },
+    "switch-mesa-20.1.0-5.patch": {
+      "url": "https://raw.githubusercontent.com/devkitPro/pacman-packages/master/switch/mesa/switch-mesa-20.1.0-5.patch",
+      "sha256": "950f93d3e5b6ae9c5a42c2918623fe9a80d7ee398d92d2e73abec86b62d75916"
+    },
+    "gl_XML.py.patch": {
+      "url": "https://raw.githubusercontent.com/devkitPro/pacman-packages/master/switch/mesa/gl_XML.py.patch",
+      "sha256": "a9bc326195b3fe29709e079466a8b2162a2ac9409f694eaad5494490155e2dd4"
+    },
+    "glX_XML.py.patch": {
+      "url": "https://raw.githubusercontent.com/devkitPro/pacman-packages/master/switch/mesa/glX_XML.py.patch",
+      "sha256": "1475defcdf8600690eaddeee28d8f01310635c1273fb541f668e8789714d36ca"
+    }
+  },
+  "mesa_patch": "mesa.patch",
+  "crossgen2": {
+    "url": "https://api.nuget.org/v3-flatcontainer/microsoft.netcore.app.crossgen2.linux-x64/10.0.12/microsoft.netcore.app.crossgen2.linux-x64.10.0.12.nupkg",
+    "sha256": "1c9527057c5db49d87a5ae38d092dc302d6f1ff8aea6a03755d5fe0e067f33db"
+  },
+  "appimage_runtime": {
+    "url": "https://github.com/AppImage/type2-runtime/releases/download/20251108/runtime-x86_64",
+    "sha256": "2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d"
   }
 }
