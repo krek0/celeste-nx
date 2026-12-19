@@ -1,0 +1,3012 @@
+diff --git a/FNA.Core.csproj b/FNA.Core.csproj
+index e694f4134aa5e5a0a802692915ee4ac53acdbc80..51e35e4c8ce21fa610be6c2eddbe2046e38705e2 100644
+--- a/FNA.Core.csproj
++++ b/FNA.Core.csproj
+@@ -247,6 +247,7 @@
+ 		<Compile Include="src\Graphics\Texture.cs" />
+ 		<Compile Include="src\Graphics\Texture2D.cs" />
+ 		<Compile Include="src\Graphics\Texture3D.cs" />
++		<Compile Include="src\Graphics\TargetContents.cs" />
+ 		<Compile Include="src\Graphics\TextureCollection.cs" />
+ 		<Compile Include="src\Graphics\TextureCube.cs" />
+ 		<Compile Include="src\Graphics\Vertices\BufferUsage.cs" />
+diff --git a/src/Game.cs b/src/Game.cs
+index c71ad3c1e684f5c12c3d0910a937ac7f163b1476..6e396b50bce607d852887cd5f83af0458e039b4f 100644
+--- a/src/Game.cs
++++ b/src/Game.cs
+@@ -220,7 +220,7 @@ namespace Microsoft.Xna.Framework
+ 		private int sleepTimeIndex = 0;
+ 		private TimeSpan worstCaseSleepPrecision = TimeSpan.FromMilliseconds(1);
+ 
+-		private static readonly TimeSpan MaxElapsedTime = TimeSpan.FromMilliseconds(500);
++		private static readonly TimeSpan MaxElapsedTime = TimeSpan.FromMilliseconds(100); // 6 updates: slow down instead of freezing while catching up
+ 
+ 		private bool[] textInputControlDown;
+ 		private bool textInputSuppress;
+diff --git a/src/Graphics/FNA3D.cs b/src/Graphics/FNA3D.cs
+index c682073d3eca70ed0bb65784d22d1e650c7165c9..0d5efb7ef3b1eb545fc5d47bb8882fb9a64b0044 100644
+--- a/src/Graphics/FNA3D.cs
++++ b/src/Graphics/FNA3D.cs
+@@ -636,6 +636,60 @@ namespace Microsoft.Xna.Framework.Graphics
+ 			SetDataOptions options
+ 		);
+ 
++		/* Horizon port: the graphics thread works out the vertices of the images. */
++		[DllImport(nativeLibName, CallingConvention = CallingConvention.Cdecl)]
++		public static extern void FNA3D_SetSpriteDataEXT(
++			IntPtr device,
++			IntPtr buffer,
++			int offsetInBytes,
++			IntPtr records,
++			int count,
++			SetDataOptions options
++		);
++
++		[DllImport(nativeLibName, CallingConvention = CallingConvention.Cdecl)]
++		public static extern byte FNA3D_SupportsSpriteDataEXT(IntPtr device);
++
++		/* Horizon port: see TargetContents. IntPtr refers to FNA3D_Texture*, to may be NULL for the screen */
++		[DllImport(nativeLibName, CallingConvention = CallingConvention.Cdecl)]
++		public static extern void FNA3D_CopyTargetEXT(
++			IntPtr device,
++			IntPtr from,
++			IntPtr to,
++			int width,
++			int height,
++			byte opaque
++		);
++
++		[DllImport(nativeLibName, CallingConvention = CallingConvention.Cdecl)]
++		public static extern void FNA3D_SetTextureOpaqueEXT(
++			IntPtr device,
++			IntPtr texture,
++			byte opaque
++		);
++
++		[DllImport(nativeLibName, CallingConvention = CallingConvention.Cdecl)]
++		public static extern byte FNA3D_SupportsCopyTargetEXT(IntPtr device);
++
++		/* Images that follow each other in the vertex buffer and have the same texture */
++		[StructLayout(LayoutKind.Sequential)]
++		public struct FNA3D_SpriteRunEXT
++		{
++			public IntPtr texture;
++			public int firstSprite;
++			public int spriteCount;
++		}
++
++		[DllImport(nativeLibName, CallingConvention = CallingConvention.Cdecl)]
++		public static extern unsafe byte FNA3D_DrawSpriteRunsEXT(
++			IntPtr device, /* FNA3D_Device* */
++			FNA3D_SpriteRunEXT* runs,
++			int count,
++			ref FNA3D_SamplerState sampler,
++			IntPtr indices, /* FNA3D_Buffer* */
++			IndexElementSize indexElementSize
++		);
++
+ 		[DllImport(nativeLibName, CallingConvention = CallingConvention.Cdecl)]
+ 		public static extern void FNA3D_GetVertexBufferData(
+ 			IntPtr device,
+diff --git a/src/Graphics/GraphicsDevice.cs b/src/Graphics/GraphicsDevice.cs
+index dcb44ddb62c75a8b2a5e63cc41c53b9ad0082193..7afe4639f3e116a8e2a30fcebfb242878c19af67 100644
+--- a/src/Graphics/GraphicsDevice.cs
++++ b/src/Graphics/GraphicsDevice.cs
+@@ -253,6 +253,13 @@ namespace Microsoft.Xna.Framework.Graphics
+ 
+ 		#endregion
+ 
++		#region Internal Target Contents
++
++		// Horizon port: skips the clears and the copies that change nothing
++		internal readonly TargetContents Contents;
++
++		#endregion
++
+ 		#region Internal Pipeline Cache
+ 
+ 		internal readonly PipelineCache PipelineCache;
+@@ -465,6 +472,8 @@ namespace Microsoft.Xna.Framework.Graphics
+ 				modifiedVertexSamplers
+ 			);
+ 
++			Contents = new TargetContents(this);
++
+ 			// Set the default viewport and scissor rect.
+ 			Viewport = new Viewport(PresentationParameters.Bounds);
+ 			ScissorRectangle = Viewport.Bounds;
+@@ -586,12 +595,14 @@ namespace Microsoft.Xna.Framework.Graphics
+ 
+ 		public void Present()
+ 		{
++			Contents.BeforeScreen();
+ 			FNA3D.FNA3D_SwapBuffers(
+ 				GLDevice,
+ 				IntPtr.Zero,
+ 				IntPtr.Zero,
+ 				PresentationParameters.DeviceWindowHandle
+ 			);
++			Contents.AfterPresent();
+ 		}
+ 
+ 		public void Present(
+@@ -603,6 +614,8 @@ namespace Microsoft.Xna.Framework.Graphics
+ 			{
+ 				overrideWindowHandle = PresentationParameters.DeviceWindowHandle;
+ 			}
++			Contents.BeforeScreen();
++			Contents.AfterPresent();
+ 			if (sourceRectangle.HasValue && destinationRectangle.HasValue)
+ 			{
+ 				Rectangle src = sourceRectangle.Value;
+@@ -704,6 +717,7 @@ namespace Microsoft.Xna.Framework.Graphics
+ 			 * The GLDevice needs to know what we're up to right away.
+ 			 * -flibit
+ 			 */
++			Contents.BeforeReset();
+ 			FNA3D.FNA3D_ResetBackbuffer(
+ 				GLDevice,
+ 				ref PresentationParameters.parameters
+@@ -787,6 +801,10 @@ namespace Microsoft.Xna.Framework.Graphics
+ 			{
+ 				options &= ~ClearOptions.Stencil;
+ 			}
++			if (Contents.Clear(options, ref color, depth, stencil))
++			{
++				return;
++			}
+ 			FNA3D.FNA3D_Clear(
+ 				GLDevice,
+ 				options,
+@@ -845,6 +863,7 @@ namespace Microsoft.Xna.Framework.Graphics
+ 			);
+ 
+ 			GCHandle handle = GCHandle.Alloc(data, GCHandleType.Pinned);
++			Contents.BeforeScreen();
+ 			FNA3D.FNA3D_ReadBackbuffer(
+ 				GLDevice,
+ 				x,
+@@ -887,8 +906,21 @@ namespace Microsoft.Xna.Framework.Graphics
+ 			}
+ 		}
+ 
++		/// <summary>While this is set, what is drawn to the screen goes there: a picture of the screen without reading it back.</summary>
++		public RenderTarget2D ScreenSubstitute
++		{
++			get;
++			set;
++		}
++
+ 		public void SetRenderTargets(params RenderTargetBinding[] renderTargets)
+ 		{
++			if (ScreenSubstitute != null && (renderTargets == null || renderTargets.Length == 0))
++			{
++				singleTargetCache[0] = new RenderTargetBinding(ScreenSubstitute);
++				renderTargets = singleTargetCache;
++			}
++
+ 			// D3D11 requires our sampler state to be valid (i.e. not point to any of our new RTs)
+ 			//  before we call SetRenderTargets. At this point FNA3D does not have a current copy
+ 			//  of the managed sampler state, so we need to apply our current state now instead of
+@@ -918,6 +950,9 @@ namespace Microsoft.Xna.Framework.Graphics
+ 				}
+ 			}
+ 
++			Contents.BeforeSwitch();
++			Contents.Watch = Contents.Enabled;
++
+ 			int newWidth;
+ 			int newHeight;
+ 			RenderTargetUsage clearTarget;
+@@ -1177,6 +1212,14 @@ namespace Microsoft.Xna.Framework.Graphics
+ 		/// <param name="primitiveCount">
+ 		/// The number of primitives to render from the index buffer.
+ 		/// </param>
++		private static int drawCalls;
++
++		/* Tells whether anything at all was drawn between two moments. */
++		public static int GetDrawCallsEXT()
++		{
++			return drawCalls;
++		}
++
+ 		public void DrawIndexedPrimitives(
+ 			PrimitiveType primitiveType,
+ 			int baseVertex,
+@@ -1189,6 +1232,7 @@ namespace Microsoft.Xna.Framework.Graphics
+ 
+ 			PrepareVertexBindingArray(baseVertex);
+ 
++			drawCalls += 1;
+ 			FNA3D.FNA3D_DrawIndexedPrimitives(
+ 				GLDevice,
+ 				primitiveType,
+@@ -1202,6 +1246,28 @@ namespace Microsoft.Xna.Framework.Graphics
+ 			);
+ 		}
+ 
++		/* Draws that only differ from the last one by their texture and their first image.
++		 * Returns false, and draws nothing, if they have to be made one by one.
++		 */
++		internal unsafe bool DrawSpriteRunsEXT(FNA3D.FNA3D_SpriteRunEXT* runs, int count)
++		{
++			if (FNA3D.FNA3D_DrawSpriteRunsEXT(
++				GLDevice,
++				runs,
++				count,
++				ref SamplerStates[0].state,
++				Indices.buffer,
++				Indices.IndexElementSize
++			) == 0)
++			{
++				return false;
++			}
++			drawCalls += count;
++			// Textures[0] is not the one that is bound anymore.
++			modifiedSamplers[0] = true;
++			return true;
++		}
++
+ 		public void DrawInstancedPrimitives(
+ 			PrimitiveType primitiveType,
+ 			int baseVertex,
+@@ -1221,6 +1287,7 @@ namespace Microsoft.Xna.Framework.Graphics
+ 
+ 			PrepareVertexBindingArray(baseVertex);
+ 
++			drawCalls += 1;
+ 			FNA3D.FNA3D_DrawInstancedPrimitives(
+ 				GLDevice,
+ 				primitiveType,
+@@ -1248,6 +1315,7 @@ namespace Microsoft.Xna.Framework.Graphics
+ 
+ 			PrepareVertexBindingArray(0);
+ 
++			drawCalls += 1;
+ 			FNA3D.FNA3D_DrawPrimitives(
+ 				GLDevice,
+ 				primitiveType,
+@@ -1292,6 +1360,7 @@ namespace Microsoft.Xna.Framework.Graphics
+ 			ibHandle.Free();
+ 			vbHandle.Free();
+ 
++			drawCalls += 1;
+ 			FNA3D.FNA3D_DrawIndexedPrimitives(
+ 				GLDevice,
+ 				primitiveType,
+@@ -1338,6 +1407,7 @@ namespace Microsoft.Xna.Framework.Graphics
+ 			ibHandle.Free();
+ 			vbHandle.Free();
+ 
++			drawCalls += 1;
+ 			FNA3D.FNA3D_DrawIndexedPrimitives(
+ 				GLDevice,
+ 				primitiveType,
+@@ -1383,6 +1453,7 @@ namespace Microsoft.Xna.Framework.Graphics
+ 			ibHandle.Free();
+ 			vbHandle.Free();
+ 
++			drawCalls += 1;
+ 			FNA3D.FNA3D_DrawIndexedPrimitives(
+ 				GLDevice,
+ 				primitiveType,
+@@ -1429,6 +1500,7 @@ namespace Microsoft.Xna.Framework.Graphics
+ 			ibHandle.Free();
+ 			vbHandle.Free();
+ 
++			drawCalls += 1;
+ 			FNA3D.FNA3D_DrawIndexedPrimitives(
+ 				GLDevice,
+ 				primitiveType,
+@@ -1467,6 +1539,7 @@ namespace Microsoft.Xna.Framework.Graphics
+ 			// Release the handles.
+ 			vbHandle.Free();
+ 
++			drawCalls += 1;
+ 			FNA3D.FNA3D_DrawPrimitives(
+ 				GLDevice,
+ 				primitiveType,
+@@ -1497,6 +1570,7 @@ namespace Microsoft.Xna.Framework.Graphics
+ 			// Release the handles.
+ 			vbHandle.Free();
+ 
++			drawCalls += 1;
+ 			FNA3D.FNA3D_DrawPrimitives(
+ 				GLDevice,
+ 				primitiveType,
+@@ -1516,10 +1590,79 @@ namespace Microsoft.Xna.Framework.Graphics
+ 
+ 		#endregion
+ 
++		#region Internal Methods for TargetContents
++
++		/* This image has another texture, or has to be read another way. */
++		internal void ImageChanged(Texture image)
++		{
++			for (int i = 0; i < modifiedSamplers.Length && i < Textures.Count; i += 1)
++			{
++				if (Textures[i] == image)
++				{
++					modifiedSamplers[i] = true;
++				}
++			}
++			for (int i = 0; i < modifiedVertexSamplers.Length && i < VertexTextures.Count; i += 1)
++			{
++				if (VertexTextures[i] == image)
++				{
++					modifiedVertexSamplers[i] = true;
++				}
++			}
++		}
++
++		internal unsafe void BindTargetsAgain()
++		{
++			IRenderTarget target = renderTargetBindings[0].RenderTarget as IRenderTarget;
++			for (int i = 0; i < renderTargetCount; i += 1)
++			{
++				nativeTargetBindings[i].texture = renderTargetBindings[i].RenderTarget.texture;
++				if (nativeTargetBindings[i].texture == IntPtr.Zero)
++				{
++					// Disposed while it is still the target
++					return;
++				}
++			}
++			fixed (FNA3D.FNA3D_RenderTargetBinding* rt = &nativeTargetBindings[0])
++			{
++				FNA3D.FNA3D_SetRenderTargets(
++					GLDevice,
++					rt,
++					renderTargetCount,
++					target.DepthStencilBuffer,
++					target.DepthStencilFormat,
++					1
++				);
++			}
++		}
++
++		internal void BindScreen()
++		{
++			FNA3D.FNA3D_SetRenderTargets(
++				GLDevice,
++				IntPtr.Zero,
++				0,
++				IntPtr.Zero,
++				DepthFormat.None,
++				1
++			);
++		}
++
++		#endregion
++
+ 		#region Private State Flush Methods
+ 
+ 		private void ApplyState()
+ 		{
++			if (Contents.Watch || (currentBlend != nextBlend && Contents.Enabled))
++			{
++				Contents.BeforeDraw(nextBlend, nextDepthStencil);
++			}
++			if (Contents.Partly && !Contents.Batch)
++			{
++				Contents.FillAll();
++			}
++
+ 			// Update Blend/DepthStencil, if applicable
+ 			if (currentBlend != nextBlend)
+ 			{
+@@ -1539,10 +1682,17 @@ namespace Microsoft.Xna.Framework.Graphics
+ 			}
+ 
+ 			// Always update RasterizerState, as it depends on other device states
+-			FNA3D.FNA3D_ApplyRasterizerState(
+-				GLDevice,
+-				ref RasterizerState.state
+-			);
++			if (Contents.Limited)
++			{
++				Contents.ApplyLimit(ref RasterizerState.state);
++			}
++			else
++			{
++				FNA3D.FNA3D_ApplyRasterizerState(
++					GLDevice,
++					ref RasterizerState.state
++				);
++			}
+ 
+ 			ApplySamplers();
+ 		}
+@@ -1558,6 +1708,24 @@ namespace Microsoft.Xna.Framework.Graphics
+ 
+ 				modifiedSamplers[sampler] = false;
+ 
++				if (	Textures[sampler] != null &&
++					Textures[sampler].shared &&
++					!Contents.BeforeRead(Textures[sampler], Textures, VertexTextures)	)
++				{
++					modifiedSamplers[sampler] = true;
++					sampler = -1;
++					continue;
++				}
++
++				if (Textures[sampler] != null)
++				{
++					Textures[sampler].lastDrawn = Texture.pictures;
++					if (Contents.Large && (sampler > 0 || !Contents.Batch))
++					{
++						Contents.Read(Textures[sampler], false);
++					}
++				}
++
+ 				FNA3D.FNA3D_VerifySampler(
+ 					GLDevice,
+ 					sampler,
+@@ -1577,12 +1745,30 @@ namespace Microsoft.Xna.Framework.Graphics
+ 
+ 				modifiedVertexSamplers[sampler] = false;
+ 
++				if (	VertexTextures[sampler] != null &&
++					VertexTextures[sampler].shared &&
++					!Contents.BeforeRead(VertexTextures[sampler], Textures, VertexTextures)	)
++				{
++					modifiedVertexSamplers[sampler] = true;
++					ApplySamplers();
++					return;
++				}
++
+ 				/* Believe it or not, this is actually how VertexTextures are
+ 				 * stored in XNA4! Their D3D9 renderer just uses the last 4
+ 				 * slots available in the device's sampler array. So that's what
+ 				 * we get to do.
+ 				 * -flibit
+ 				 */
++				if (VertexTextures[sampler] != null)
++				{
++					VertexTextures[sampler].lastDrawn = Texture.pictures;
++					if (Contents.Large)
++					{
++						Contents.Read(VertexTextures[sampler], false);
++					}
++				}
++
+ 				FNA3D.FNA3D_VerifyVertexSampler(
+ 					GLDevice,
+ 					sampler,
+diff --git a/src/Graphics/RenderTarget2D.cs b/src/Graphics/RenderTarget2D.cs
+index 15c3384bed45616dd442db8722259dbec4f04fc6..a486fd41804035fdc34e0d4803303c3749adafba 100644
+--- a/src/Graphics/RenderTarget2D.cs
++++ b/src/Graphics/RenderTarget2D.cs
+@@ -73,6 +73,9 @@ namespace Microsoft.Xna.Framework.Graphics
+ 		private IntPtr glDepthStencilBuffer;
+ 		private IntPtr glColorBuffer;
+ 
++		// Horizon port: what is known about the content, if this is followed
++		internal readonly TargetContents.State state;
++
+ 		#endregion
+ 
+ 		#region ContentLost Event
+@@ -160,6 +163,17 @@ namespace Microsoft.Xna.Framework.Graphics
+ 			// If we don't need a depth buffer then we're done.
+ 			if (DepthStencilFormat == DepthFormat.None)
+ 			{
++				if (	graphicsDevice.Contents.Enabled &&
++					MultiSampleCount == 0 &&
++					LevelCount == 1 &&
++					Format == SurfaceFormat.Color	)
++				{
++					state = new TargetContents.State();
++					graphicsDevice.Contents.Large |= (
++						Width > graphicsDevice.PresentationParameters.BackBufferWidth ||
++						Height > graphicsDevice.PresentationParameters.BackBufferHeight
++					);
++				}
+ 				return;
+ 			}
+ 
+@@ -180,6 +194,11 @@ namespace Microsoft.Xna.Framework.Graphics
+ 		{
+ 			if (!IsDisposed)
+ 			{
++				if (state != null)
++				{
++					GraphicsDevice.Contents.Leave(this);
++				}
++
+ 				IntPtr toDispose = Interlocked.Exchange(ref glColorBuffer, IntPtr.Zero);
+ 				if (toDispose != IntPtr.Zero)
+ 				{
+diff --git a/src/Graphics/SpriteBatch.cs b/src/Graphics/SpriteBatch.cs
+index 0a0dffb92eb7dc43f6c585f8a367bb43600a8742..82b019dffc6ced29ace3b59b8a2a1afd7f6eaa34 100644
+--- a/src/Graphics/SpriteBatch.cs
++++ b/src/Graphics/SpriteBatch.cs
+@@ -97,6 +97,49 @@ namespace Microsoft.Xna.Framework.Graphics
+ 		private VertexPositionColorTexture4[] vertexInfo;
+ 		private Texture2D[] textureInfo;
+ 
++		/* Horizon port: when the graphics thread can work out the vertices, Deferred
++		 * batches only write down what to draw, here instead of in vertexInfo.
++		 */
++		private SpriteRecord[] records;
++		private bool recording;
++
++		// Draws of the current batch that only differ by their texture
++		private FNA3D.FNA3D_SpriteRunEXT[] runs;
++		private int runCount;
++		// Where the images that follow the last run start in textureInfo
++		private int runTextures;
++
++		/* Skip sprites which cannot touch the viewport. Set by the game around
++		 * its gameplay layer only. Sprites using a custom Effect are always kept,
++		 * since a vertex shader may move them.
++		 */
++		public static bool CullOffscreen;
++
++		/* Images that wait in a batch were not given to the graphics chip yet: before
++		 * unloading what was not drawn, they count as drawn in this picture.
++		 */
++		private static readonly System.Collections.Generic.List<WeakReference<SpriteBatch>> everyBatch = new();
++		public static void KeepQueuedEXT()
++		{
++			lock (everyBatch)
++			{
++				foreach (WeakReference<SpriteBatch> reference in everyBatch)
++				{
++					if (!reference.TryGetTarget(out SpriteBatch batch))
++					{
++						continue;
++					}
++					for (int i = 0; i < batch.numSprites; i += 1)
++					{
++						if (batch.textureInfo[i] is Texture2D image)
++						{
++							image.lastDrawn = Texture.pictures;
++						}
++					}
++				}
++			}
++		}
++
+ 		// Default SpriteBatch Effect
+ 		private Effect spriteEffect;
+ 		private IntPtr spriteMatrixTransform;
+@@ -156,6 +199,11 @@ namespace Microsoft.Xna.Framework.Graphics
+ 
+ 			vertexInfo = new VertexPositionColorTexture4[MAX_SPRITES];
+ 			textureInfo = new Texture2D[MAX_SPRITES];
++			lock (everyBatch)
++			{
++				everyBatch.RemoveAll(static batch => !batch.TryGetTarget(out _));
++				everyBatch.Add(new WeakReference<SpriteBatch>(this));
++			}
+ 			spriteInfos = new SpriteInfo[MAX_SPRITES];
+ 			sortedSpriteInfos = new IntPtr[MAX_SPRITES];
+ 			vertexBuffer = new DynamicVertexBuffer(
+@@ -184,6 +232,50 @@ namespace Microsoft.Xna.Framework.Graphics
+ 			supportsNoOverwrite = FNA3D.FNA3D_SupportsNoOverwrite(
+ 				GraphicsDevice.GLDevice
+ 			) == 1;
++			if (SupportsRecords(GraphicsDevice.GLDevice))
++			{
++				records = new SpriteRecord[MAX_SPRITES];
++				if (SupportsRuns())
++				{
++					runs = new FNA3D.FNA3D_SpriteRunEXT[256];
++				}
++			}
++		}
++
++		private static unsafe bool SupportsRuns()
++		{
++			FNA3D.FNA3D_SamplerState sampler = default(FNA3D.FNA3D_SamplerState);
++			try
++			{
++				// No device: only tells whether the launcher has it.
++				FNA3D.FNA3D_DrawSpriteRunsEXT(IntPtr.Zero, null, 0, ref sampler, IntPtr.Zero, IndexElementSize.SixteenBits);
++				return true;
++			}
++			catch (EntryPointNotFoundException)
++			{
++				return false;
++			}
++			catch (DllNotFoundException)
++			{
++				return false;
++			}
++		}
++
++		/* The launcher may be older than this file. */
++		private static bool SupportsRecords(IntPtr device)
++		{
++			try
++			{
++				return FNA3D.FNA3D_SupportsSpriteDataEXT(device) == 1;
++			}
++			catch (EntryPointNotFoundException)
++			{
++				return false;
++			}
++			catch (DllNotFoundException)
++			{
++				return false;
++			}
+ 		}
+ 
+ 		#endregion
+@@ -291,6 +383,7 @@ namespace Microsoft.Xna.Framework.Graphics
+ 			beginCalled = true;
+ 
+ 			this.sortMode = sortMode;
++			recording = records != null && sortMode == SpriteSortMode.Deferred;
+ 
+ 			this.blendState = blendState ?? BlendState.AlphaBlend;
+ 			this.samplerState = samplerState ?? SamplerState.LinearClamp;
+@@ -418,51 +511,7 @@ namespace Microsoft.Xna.Framework.Graphics
+ 			float layerDepth
+ 		) {
+ 			CheckBegin("Draw");
+-			float sourceX, sourceY, sourceW, sourceH;
+-			float destW = scale;
+-			float destH = scale;
+-			if (sourceRectangle.HasValue)
+-			{
+-				sourceX = sourceRectangle.Value.X / (float) texture.Width;
+-				sourceY = sourceRectangle.Value.Y / (float) texture.Height;
+-				sourceW = Math.Sign(sourceRectangle.Value.Width) * Math.Max(
+-					Math.Abs(sourceRectangle.Value.Width),
+-					MathHelper.MachineEpsilonFloat
+-				) / (float) texture.Width;
+-				sourceH = Math.Sign(sourceRectangle.Value.Height) * Math.Max(
+-					Math.Abs(sourceRectangle.Value.Height),
+-					MathHelper.MachineEpsilonFloat
+-				) / (float) texture.Height;
+-				destW *= sourceRectangle.Value.Width;
+-				destH *= sourceRectangle.Value.Height;
+-			}
+-			else
+-			{
+-				sourceX = 0.0f;
+-				sourceY = 0.0f;
+-				sourceW = 1.0f;
+-				sourceH = 1.0f;
+-				destW *= texture.Width;
+-				destH *= texture.Height;
+-			}
+-			PushSprite(
+-				texture,
+-				sourceX,
+-				sourceY,
+-				sourceW,
+-				sourceH,
+-				position.X,
+-				position.Y,
+-				destW,
+-				destH,
+-				color,
+-				origin.X / sourceW / (float) texture.Width,
+-				origin.Y / sourceH / (float) texture.Height,
+-				(float) Math.Sin(rotation),
+-				(float) Math.Cos(rotation),
+-				layerDepth,
+-				(byte) (effects & (SpriteEffects) 0x03)
+-			);
++			PushImage(texture, position, ref sourceRectangle, color, rotation, origin, scale, scale, effects, layerDepth);
+ 		}
+ 
+ 		public void Draw(
+@@ -477,49 +526,7 @@ namespace Microsoft.Xna.Framework.Graphics
+ 			float layerDepth
+ 		) {
+ 			CheckBegin("Draw");
+-			float sourceX, sourceY, sourceW, sourceH;
+-			if (sourceRectangle.HasValue)
+-			{
+-				sourceX = sourceRectangle.Value.X / (float) texture.Width;
+-				sourceY = sourceRectangle.Value.Y / (float) texture.Height;
+-				sourceW = Math.Sign(sourceRectangle.Value.Width) * Math.Max(
+-					Math.Abs(sourceRectangle.Value.Width),
+-					MathHelper.MachineEpsilonFloat
+-				) / (float) texture.Width;
+-				sourceH = Math.Sign(sourceRectangle.Value.Height) * Math.Max(
+-					Math.Abs(sourceRectangle.Value.Height),
+-					MathHelper.MachineEpsilonFloat
+-				) / (float) texture.Height;
+-				scale.X *= sourceRectangle.Value.Width;
+-				scale.Y *= sourceRectangle.Value.Height;
+-			}
+-			else
+-			{
+-				sourceX = 0.0f;
+-				sourceY = 0.0f;
+-				sourceW = 1.0f;
+-				sourceH = 1.0f;
+-				scale.X *= texture.Width;
+-				scale.Y *= texture.Height;
+-			}
+-			PushSprite(
+-				texture,
+-				sourceX,
+-				sourceY,
+-				sourceW,
+-				sourceH,
+-				position.X,
+-				position.Y,
+-				scale.X,
+-				scale.Y,
+-				color,
+-				origin.X / sourceW / (float) texture.Width,
+-				origin.Y / sourceH / (float) texture.Height,
+-				(float) Math.Sin(rotation),
+-				(float) Math.Cos(rotation),
+-				layerDepth,
+-				(byte) (effects & (SpriteEffects) 0x03)
+-			);
++			PushImage(texture, position, ref sourceRectangle, color, rotation, origin, scale.X, scale.Y, effects, layerDepth);
+ 		}
+ 
+ 		public void Draw(
+@@ -1053,6 +1060,230 @@ namespace Microsoft.Xna.Framework.Graphics
+ 
+ 		#region Private Methods
+ 
++		/* Whether every sprite inside this area would be skipped by CullOffscreen. */
++		public static bool MissesViewEXT(SpriteBatch batch, float x, float y, float width, float height)
++		{
++			if (!CullOffscreen || !batch.beginCalled || batch.customEffect != null)
++			{
++				return false;
++			}
++			Viewport view = batch.GraphicsDevice.Viewport;
++			float halfW = Math.Abs(width) * 0.5f, halfH = Math.Abs(height) * 0.5f;
++			float midX = x + width * 0.5f, midY = y + height * 0.5f;
++			float center = midX * batch.transformMatrix.M11 + midY * batch.transformMatrix.M21 + batch.transformMatrix.M41;
++			float extent = halfW * Math.Abs(batch.transformMatrix.M11) + halfH * Math.Abs(batch.transformMatrix.M21) + 4.0f;
++			if (center + extent < 0.0f || center - extent > view.Width)
++			{
++				return true;
++			}
++			center = midX * batch.transformMatrix.M12 + midY * batch.transformMatrix.M22 + batch.transformMatrix.M42;
++			extent = halfW * Math.Abs(batch.transformMatrix.M12) + halfH * Math.Abs(batch.transformMatrix.M22) + 4.0f;
++			return center + extent < 0.0f || center - extent > view.Height;
++		}
++
++		/* The two usual ways to draw an image, with the same results as PushSprite: nothing is worked out for an
++		 * image that is not seen, and there is no division where the size of the texture cancels out.
++		 */
++		private unsafe void PushImage(
++			Texture2D texture,
++			Vector2 position,
++			ref Rectangle? sourceRectangle,
++			Color color,
++			float rotation,
++			Vector2 origin,
++			float scaleX,
++			float scaleY,
++			SpriteEffects effects,
++			float layerDepth
++		) {
++			int textureW = texture.Width, textureH = texture.Height;
++			int x = 0, y = 0, w = textureW, h = textureH;
++			if (sourceRectangle.HasValue)
++			{
++				ref readonly Rectangle source = ref Nullable.GetValueRefOrDefaultRef(ref sourceRectangle);
++				x = source.X;
++				y = source.Y;
++				w = source.Width;
++				h = source.Height;
++			}
++			float destW = scaleX * w, destH = scaleY * h;
++
++			if (CullOffscreen && customEffect == null)
++			{
++				/* Largest distance from the position to any corner, whatever the rotation. */
++				float before = origin.X * scaleX, above = origin.Y * scaleY;
++				float reach = (
++					Math.Max(Math.Abs(before), Math.Abs(destW - before)) +
++					Math.Max(Math.Abs(above), Math.Abs(destH - above))
++				);
++				Viewport view = GraphicsDevice.Viewport;
++				float center = position.X * transformMatrix.M11 + position.Y * transformMatrix.M21 + transformMatrix.M41;
++				float extent = reach * (Math.Abs(transformMatrix.M11) + Math.Abs(transformMatrix.M21)) + 4.0f;
++				if (center + extent < 0.0f || center - extent > view.Width)
++				{
++					return;
++				}
++				center = position.X * transformMatrix.M12 + position.Y * transformMatrix.M22 + transformMatrix.M42;
++				extent = reach * (Math.Abs(transformMatrix.M12) + Math.Abs(transformMatrix.M22)) + 4.0f;
++				if (center + extent < 0.0f || center - extent > view.Height)
++				{
++					return;
++				}
++			}
++
++			if (	recording &&
++				numSprites < records.Length &&
++				numSprites < textureInfo.Length &&
++				(uint) textureW <= ushort.MaxValue &&
++				(uint) textureH <= ushort.MaxValue	)
++			{
++				ref SpriteRecord record = ref records[numSprites];
++				record.X = position.X;
++				record.Y = position.Y;
++				record.W = destW;
++				record.H = destH;
++				record.OriginX = origin.X;
++				record.OriginY = origin.Y;
++				record.Rotation = rotation;
++				record.Depth = layerDepth;
++				record.Color = color.PackedValue;
++				record.How = (uint) (effects & (SpriteEffects) 0x03);
++				record.SourceX = x;
++				record.SourceY = y;
++				record.SourceW = w;
++				record.SourceH = h;
++				record.Texture = (uint) textureW | ((uint) textureH << 16);
++				Keep(ref System.Runtime.CompilerServices.Unsafe.Add(ref System.Runtime.InteropServices.MemoryMarshal.GetArrayDataReference(textureInfo), numSprites), texture);
++				numSprites += 1;
++				return;
++			}
++
++			float sourceX, sourceY, sourceW, sourceH, originX, originY;
++			Part(x, w, textureW, origin.X, out sourceX, out sourceW, out originX);
++			Part(y, h, textureH, origin.Y, out sourceY, out sourceH, out originY);
++			float sin = 0.0f, cos = 1.0f;
++			if (rotation != 0.0f)
++			{
++				sin = (float) Math.Sin(rotation);
++				cos = (float) Math.Cos(rotation);
++			}
++
++			if (recording || sortMode != SpriteSortMode.Deferred || numSprites >= vertexInfo.Length || numSprites >= textureInfo.Length)
++			{
++				PushSprite(
++					texture,
++					sourceX,
++					sourceY,
++					sourceW,
++					sourceH,
++					position.X,
++					position.Y,
++					destW,
++					destH,
++					color,
++					originX,
++					originY,
++					sin,
++					cos,
++					layerDepth,
++					(byte) (effects & (SpriteEffects) 0x03)
++				);
++				return;
++			}
++
++			fixed (VertexPositionColorTexture4* sprite = &vertexInfo[numSprites])
++			{
++				Corners(
++					(float*) sprite,
++					position.X,
++					position.Y,
++					-originX * destW,
++					(1.0f - originX) * destW,
++					-originY * destH,
++					(1.0f - originY) * destH,
++					sin,
++					cos,
++					layerDepth,
++					color.PackedValue
++				);
++				float near = (0.0f * sourceW) + sourceX, far = sourceW + sourceX;
++				float left = (effects & SpriteEffects.FlipHorizontally) == 0 ? near : far;
++				float right = (effects & SpriteEffects.FlipHorizontally) == 0 ? far : near;
++				near = (0.0f * sourceH) + sourceY;
++				far = sourceH + sourceY;
++				float top = (effects & SpriteEffects.FlipVertically) == 0 ? near : far;
++				float bottom = (effects & SpriteEffects.FlipVertically) == 0 ? far : near;
++				sprite->TextureCoordinate0.X = left;
++				sprite->TextureCoordinate0.Y = top;
++				sprite->TextureCoordinate1.X = right;
++				sprite->TextureCoordinate1.Y = top;
++				sprite->TextureCoordinate2.X = left;
++				sprite->TextureCoordinate2.Y = bottom;
++				sprite->TextureCoordinate3.X = right;
++				sprite->TextureCoordinate3.Y = bottom;
++			}
++			/* The array is always a Texture2D[]: skip the type check of each store. */
++			Keep(ref System.Runtime.CompilerServices.Unsafe.Add(ref System.Runtime.InteropServices.MemoryMarshal.GetArrayDataReference(textureInfo), numSprites), texture);
++			numSprites += 1;
++		}
++
++		/* Frames look alike: the place often has this texture already. Storing a reference costs much more than reading it. */
++		[System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
++		private static void Keep(ref Texture2D place, Texture2D texture)
++		{
++			if (!ReferenceEquals(place, texture)) place = texture;
++		}
++
++		/* Where a part of a texture starts, its length, and the origin inside it, all relative. The usual sums are at / texture,
++		 * size / texture, and origin / (size / texture) / texture: these give the same numbers to the last bit.
++		 */
++		[System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
++		private static void Part(int at, int size, int texture, float origin, out float start, out float length, out float middle)
++		{
++			if (size == texture)
++			{
++				start = at == 0 ? 0.0f : at / (float) texture;
++				length = 1.0f;
++				middle = origin == 0.0f ? 0.0f : origin / (float) size;
++			}
++			else if (size != 0 && System.Numerics.BitOperations.IsPow2(texture))
++			{
++				float unit = BitConverter.Int32BitsToSingle((127 - System.Numerics.BitOperations.Log2((uint) texture)) << 23);
++				start = at * unit;
++				length = size * unit;
++				middle = origin == 0.0f ? 0.0f : origin / (float) size;
++			}
++			else
++			{
++				start = at / (float) texture;
++				length = size / (float) texture;
++				middle = origin / length / (float) texture;
++			}
++		}
++
++		[System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
++		private static unsafe void Corners(float* sprite, float x, float y, float left, float right, float top, float bottom, float sin, float cos, float depth, uint color)
++		{
++			float topX = -sin * top, bottomX = -sin * bottom, leftX = cos * left, rightX = cos * right;
++			float topY = cos * top, bottomY = cos * bottom, leftY = sin * left, rightY = sin * right;
++			sprite[0] = topX + leftX + x;
++			sprite[1] = topY + leftY + y;
++			sprite[2] = depth;
++			((uint*) sprite)[3] = color;
++			sprite[6] = topX + rightX + x;
++			sprite[7] = topY + rightY + y;
++			sprite[8] = depth;
++			((uint*) sprite)[9] = color;
++			sprite[12] = bottomX + leftX + x;
++			sprite[13] = bottomY + leftY + y;
++			sprite[14] = depth;
++			((uint*) sprite)[15] = color;
++			sprite[18] = bottomX + rightX + x;
++			sprite[19] = bottomY + rightY + y;
++			sprite[20] = depth;
++			((uint*) sprite)[21] = color;
++		}
++
+ 		private unsafe void PushSprite(
+ 			Texture2D texture,
+ 			float sourceX,
+@@ -1071,6 +1302,28 @@ namespace Microsoft.Xna.Framework.Graphics
+ 			float depth,
+ 			byte effects
+ 		) {
++			if (CullOffscreen && customEffect == null)
++			{
++				// Largest distance from the position to any corner, whatever the rotation.
++				float reach = (
++					Math.Abs(destinationW) * Math.Max(Math.Abs(originX), Math.Abs(1.0f - originX)) +
++					Math.Abs(destinationH) * Math.Max(Math.Abs(originY), Math.Abs(1.0f - originY))
++				);
++				Viewport view = GraphicsDevice.Viewport;
++				float center = destinationX * transformMatrix.M11 + destinationY * transformMatrix.M21 + transformMatrix.M41;
++				float extent = reach * (Math.Abs(transformMatrix.M11) + Math.Abs(transformMatrix.M21)) + 4.0f;
++				if (center + extent < 0.0f || center - extent > view.Width)
++				{
++					return;
++				}
++				center = destinationX * transformMatrix.M12 + destinationY * transformMatrix.M22 + transformMatrix.M42;
++				extent = reach * (Math.Abs(transformMatrix.M12) + Math.Abs(transformMatrix.M22)) + 4.0f;
++				if (center + extent < 0.0f || center - extent > view.Height)
++				{
++					return;
++				}
++			}
++
+ 			if (numSprites >= vertexInfo.Length)
+ 			{
+ 				if (vertexInfo.Length >= MAX_ARRAYSIZE)
+@@ -1093,6 +1346,10 @@ namespace Microsoft.Xna.Framework.Graphics
+ 					int newMax = Math.Min(vertexInfo.Length * 2, MAX_ARRAYSIZE);
+ 					Array.Resize(ref vertexInfo, newMax);
+ 					Array.Resize(ref textureInfo, newMax);
++					if (records != null)
++					{
++						Array.Resize(ref records, newMax);
++					}
+ 					Array.Resize(ref spriteInfos, newMax);
+ 					Array.Resize(ref sortedSpriteInfos, newMax);
+ 				}
+@@ -1147,6 +1404,32 @@ namespace Microsoft.Xna.Framework.Graphics
+ 				}
+ 				DrawPrimitives(texture, offset, 1);
+ 			}
++			else if (recording)
++			{
++				fixed (SpriteRecord* record = &records[numSprites])
++				{
++					float* numbers = (float*) record;
++					numbers[0] = sourceX;
++					numbers[1] = sourceY;
++					numbers[2] = sourceW;
++					numbers[3] = sourceH;
++					numbers[4] = destinationX;
++					numbers[5] = destinationY;
++					numbers[6] = destinationW;
++					numbers[7] = destinationH;
++					numbers[8] = originX;
++					numbers[9] = originY;
++					numbers[10] = rotationSin;
++					numbers[11] = rotationCos;
++					numbers[12] = depth;
++					((uint*) record)[13] = color.PackedValue;
++					((uint*) record)[14] = effects | 256u;
++				}
++
++				if (numSprites >= textureInfo.Length) throw new IndexOutOfRangeException();
++				Keep(ref System.Runtime.CompilerServices.Unsafe.Add(ref System.Runtime.InteropServices.MemoryMarshal.GetArrayDataReference(textureInfo), numSprites), texture);
++				numSprites += 1;
++			}
+ 			else if (sortMode == SpriteSortMode.Deferred)
+ 			{
+ 				fixed (VertexPositionColorTexture4* sprite = &vertexInfo[numSprites])
+@@ -1171,7 +1454,9 @@ namespace Microsoft.Xna.Framework.Graphics
+ 					);
+ 				}
+ 
+-				textureInfo[numSprites] = texture;
++				/* The array is always a Texture2D[]: skip the type check of each store. */
++				if (numSprites >= textureInfo.Length) throw new IndexOutOfRangeException();
++				Keep(ref System.Runtime.CompilerServices.Unsafe.Add(ref System.Runtime.InteropServices.MemoryMarshal.GetArrayDataReference(textureInfo), numSprites), texture);
+ 				numSprites += 1;
+ 			}
+ 			else
+@@ -1196,7 +1481,9 @@ namespace Microsoft.Xna.Framework.Graphics
+ 					spriteInfo->effects = effects;
+ 				}
+ 
+-				textureInfo[numSprites] = texture;
++				/* The array is always a Texture2D[]: skip the type check of each store. */
++				if (numSprites >= textureInfo.Length) throw new IndexOutOfRangeException();
++				Keep(ref System.Runtime.CompilerServices.Unsafe.Add(ref System.Runtime.InteropServices.MemoryMarshal.GetArrayDataReference(textureInfo), numSprites), texture);
+ 				numSprites += 1;
+ 			}
+ 		}
+@@ -1211,6 +1498,35 @@ namespace Microsoft.Xna.Framework.Graphics
+ 				return;
+ 			}
+ 
++			TargetContents contents = GraphicsDevice.Contents;
++			if (contents.Large)
++			{
++				Texture2D last = null;
++				for (int i = 0; i < numSprites; i += 1)
++				{
++					Texture2D image = textureInfo[i];
++					if (image != last)
++					{
++						last = image;
++						contents.Read(image, numSprites == 1 && customEffect == null && IsWholeAtOrigin(image));
++					}
++				}
++			}
++
++			if (	numSprites == 1 &&
++				contents.NeedsDepth(textureInfo[0] as RenderTarget2D, depthStencilState) &&
++				CoversScreen()	)
++			{
++				contents.ZeroDepth();
++			}
++			if (ChangesNothing())
++			{
++				numSprites = 0;
++				return;
++			}
++
++			contents.Batch = true;
++
+ 			if (sortMode != SpriteSortMode.Deferred)
+ 			{
+ 				IComparer<IntPtr> comparer;
+@@ -1266,6 +1582,19 @@ namespace Microsoft.Xna.Framework.Graphics
+ 				}}}
+ 			}
+ 
++			if (numSprites == 1 && !ClipToPart(contents, 0))
++			{
++				// As if it had been drawn
++				GraphicsDevice.Textures[0] = textureInfo[0];
++				numSprites = 0;
++				contents.Batch = false;
++				return;
++			}
++			if (contents.AsksWhere())
++			{
++				SayWhere(contents);
++			}
++
+ 			int arrayOffset = 0;
+ 		nextbatch:
+ 			int batchSize = Math.Min(numSprites, MAX_SPRITES);
+@@ -1273,17 +1602,62 @@ namespace Microsoft.Xna.Framework.Graphics
+ 			int offset = 0;
+ 
+ 			Texture2D curTexture = textureInfo[arrayOffset];
++			/* The first draw applies the effect and the states, the last one leaves
++			 * the texture that is expected. Those in between can go in one call.
++			 */
++			bool first = true;
++			runCount = 0;
+ 			for (int i = 1; i < batchSize; i += 1)
+ 			{
+ 				Texture2D tex = textureInfo[arrayOffset + i];
+ 				if (tex != curTexture)
+ 				{
+-					DrawPrimitives(curTexture, baseOff + offset, i - offset);
++					bool layer = i == offset + 1 && IsLayer(curTexture);
++					if (runs != null && runCount == runs.Length)
++					{
++						// This may be where they turn out not to be supported.
++						DrawRuns();
++					}
++					if (	first || layer ||
++						runs == null ||
++						customEffect != null ||
++						curTexture.shared ||
++						curTexture.texture == IntPtr.Zero	)
++					{
++						DrawRuns();
++						if (layer)
++						{
++							DrawLayer(contents, arrayOffset + offset, baseOff + offset);
++						}
++						else
++						{
++							DrawPrimitives(curTexture, baseOff + offset, i - offset);
++						}
++						// Runs go straight to the driver. Apply the normal scissor before the next ones.
++						first = layer;
++					}
++					else
++					{
++						ref FNA3D.FNA3D_SpriteRunEXT run = ref runs[runCount];
++						run.texture = curTexture.texture;
++						run.firstSprite = baseOff + offset;
++						run.spriteCount = i - offset;
++						runCount += 1;
++						runTextures = arrayOffset + i;
++					}
+ 					curTexture = tex;
+ 					offset = i;
+ 				}
+ 			}
+-			DrawPrimitives(curTexture, baseOff + offset, batchSize - offset);
++			DrawRuns();
++			if (batchSize > 1 && batchSize == offset + 1 && IsLayer(curTexture))
++			{
++				DrawLayer(contents, arrayOffset + offset, baseOff + offset);
++			}
++			else
++			{
++				DrawPrimitives(curTexture, baseOff + offset, batchSize - offset);
++			}
+ 
+ 			if (numSprites > MAX_SPRITES)
+ 			{
+@@ -1292,6 +1666,372 @@ namespace Microsoft.Xna.Framework.Graphics
+ 				goto nextbatch;
+ 			}
+ 			numSprites = 0;
++			contents.Batch = false;
++			contents.Unclip();
++		}
++
++		/* Horizon port: the corners of an image as the vertices have them, before the
++		 * matrix, and the part of the texture that it shows, 0 to 1.
++		 */
++		private unsafe void Place(int index, float* x, float* y, out Vector4 part, out float depth)
++		{
++			if (!recording)
++			{
++				ref VertexPositionColorTexture4 sprite = ref vertexInfo[index];
++				x[0] = sprite.Position0.X;
++				y[0] = sprite.Position0.Y;
++				x[1] = sprite.Position1.X;
++				y[1] = sprite.Position1.Y;
++				x[2] = sprite.Position2.X;
++				y[2] = sprite.Position2.Y;
++				x[3] = sprite.Position3.X;
++				y[3] = sprite.Position3.Y;
++				part.X = sprite.TextureCoordinate0.X;
++				part.Y = sprite.TextureCoordinate0.Y;
++				part.Z = sprite.TextureCoordinate3.X;
++				part.W = sprite.TextureCoordinate3.Y;
++				depth = sprite.Position0.Z;
++				return;
++			}
++
++			float atX, atY, w, h, originX, originY, sin = 0.0f, cos = 1.0f;
++			uint how;
++			fixed (SpriteRecord* record = &records[index])
++			{
++				how = record->How;
++				if ((how & 256u) != 0)
++				{
++					// The other layout, see PushSprite
++					float* n = (float*) record;
++					part.X = n[0];
++					part.Y = n[1];
++					part.Z = n[2];
++					part.W = n[3];
++					atX = n[4];
++					atY = n[5];
++					w = n[6];
++					h = n[7];
++					originX = n[8];
++					originY = n[9];
++					sin = n[10];
++					cos = n[11];
++					depth = n[12];
++				}
++				else
++				{
++					Part(record->SourceX, record->SourceW, (int) (record->Texture & 0xffff), record->OriginX, out part.X, out part.Z, out originX);
++					Part(record->SourceY, record->SourceH, (int) (record->Texture >> 16), record->OriginY, out part.Y, out part.W, out originY);
++					atX = record->X;
++					atY = record->Y;
++					w = record->W;
++					h = record->H;
++					if (record->Rotation != 0.0f)
++					{
++						sin = (float) Math.Sin(record->Rotation);
++						cos = (float) Math.Cos(record->Rotation);
++					}
++					depth = record->Depth;
++				}
++			}
++			for (int i = 0; i < 4; i += 1)
++			{
++				float cornerX = ((i & 1) - originX) * w, cornerY = ((i >> 1) - originY) * h;
++				x[i] = cos * cornerX - sin * cornerY + atX;
++				y[i] = cos * cornerY + sin * cornerX + atY;
++			}
++			part.Z += part.X;
++			part.W += part.Y;
++			if ((how & 1u) != 0)
++			{
++				(part.X, part.Z) = (part.Z, part.X);
++			}
++			if ((how & 2u) != 0)
++			{
++				(part.Y, part.W) = (part.W, part.Y);
++			}
++		}
++
++		/* Whether the matrix only moves, turns and scales in the plane. */
++		private bool IsFlat()
++		{
++			return	transformMatrix.M14 == 0.0f && transformMatrix.M24 == 0.0f &&
++				transformMatrix.M34 == 0.0f && transformMatrix.M44 == 1.0f &&
++				transformMatrix.M31 == 0.0f && transformMatrix.M32 == 0.0f;
++		}
++
++		/* A large layer of an interface, often just a few letters on a transparent
++		 * background. In a batch of such layers each one has a different scissor.
++		 */
++		private bool IsLayer(Texture2D texture)
++		{
++			return texture is RenderTarget2D target && target.state?.Sparse == true && customEffect == null;
++		}
++
++		private void DrawLayer(TargetContents contents, int index, int sprite)
++		{
++			if (ClipToPart(contents, index))
++			{
++				DrawPrimitives(textureInfo[index], sprite, 1);
++				contents.Unclip();
++			}
++			else
++			{
++				GraphicsDevice.Textures[0] = textureInfo[index];
++			}
++		}
++
++		/* Keep only the part where something was drawn. Returns false for an empty layer. */
++		private unsafe bool ClipToPart(TargetContents contents, int index)
++		{
++			if (	customEffect != null ||
++				textureInfo[index] is not RenderTarget2D image ||
++				samplerState.Filter == TextureFilter.Anisotropic ||
++				!IsFlat() || transformMatrix.M12 != 0.0f || transformMatrix.M21 != 0.0f ||
++				!contents.PartOf(image, blendState, depthStencilState, out Rectangle filled)	)
++			{
++				return true;
++			}
++			float* x = stackalloc float[4];
++			float* y = stackalloc float[4];
++			Place(index, x, y, out Vector4 part, out _);
++			if (	x[0] != x[2] || x[1] != x[3] || y[0] != y[1] || y[2] != y[3] ||
++				part.X < 0.0f || part.Y < 0.0f || part.Z > 1.0f || part.W > 1.0f ||
++				!(part.Z > part.X) || !(part.W > part.Y)	)
++			{
++				// Turned, upside down or repeated
++				return true;
++			}
++			if (filled.IsEmpty)
++			{
++				return false;
++			}
++			Viewport view = GraphicsDevice.Viewport;
++			if (	!Range(x[0], x[1], transformMatrix.M11, transformMatrix.M41, view.X, part.X, part.Z, filled.X, filled.Right, image.Width, samplerState.AddressU, out float left, out float right) ||
++				!Range(y[0], y[2], transformMatrix.M22, transformMatrix.M42, view.Y, part.Y, part.W, filled.Y, filled.Bottom, image.Height, samplerState.AddressV, out float top, out float bottom)	)
++			{
++				return true;
++			}
++			contents.Clip(left, top, right, bottom);
++			return true;
++		}
++
++		/* Whether the only image goes over the whole screen, at a depth of 0. */
++		private unsafe bool CoversScreen()
++		{
++			Viewport view = GraphicsDevice.Viewport;
++			PresentationParameters screen = GraphicsDevice.PresentationParameters;
++			if (	customEffect != null ||
++				!IsFlat() || transformMatrix.M12 != 0.0f || transformMatrix.M21 != 0.0f ||
++				transformMatrix.M13 != 0.0f || transformMatrix.M23 != 0.0f || transformMatrix.M43 != 0.0f ||
++				rasterizerState.CullMode != CullMode.None ||
++				rasterizerState.FillMode != FillMode.Solid ||
++				rasterizerState.ScissorTestEnable ||
++				rasterizerState.DepthBias != 0.0f || rasterizerState.SlopeScaleDepthBias != 0.0f ||
++				view.X != 0 || view.Y != 0 || view.MinDepth != 0.0f || view.MaxDepth != 1.0f ||
++				view.Width != screen.BackBufferWidth || view.Height != screen.BackBufferHeight	)
++			{
++				return false;
++			}
++			float* x = stackalloc float[4];
++			float* y = stackalloc float[4];
++			Place(0, x, y, out _, out float depth);
++			return	depth == 0.0f &&
++				x[0] == x[2] && x[1] == x[3] && y[0] == y[1] && y[2] == y[3] &&
++				x[0] * transformMatrix.M11 + transformMatrix.M41 <= 0.0f &&
++				y[0] * transformMatrix.M22 + transformMatrix.M42 <= 0.0f &&
++				x[1] * transformMatrix.M11 + transformMatrix.M41 >= view.Width &&
++				y[2] * transformMatrix.M22 + transformMatrix.M42 >= view.Height;
++		}
++
++		/* Where a part of an image goes, along one side. */
++		private static bool Range(
++			float start,
++			float end,
++			float scale,
++			float move,
++			int view,
++			float from,
++			float to,
++			int first,
++			int last,
++			int size,
++			TextureAddressMode address,
++			out float low,
++			out float high
++		) {
++			// The filter reads the points around. At an edge, these may be on the other side.
++			float a = (first - 2) / (float) size, b = (last + 2) / (float) size;
++			if (address != TextureAddressMode.Clamp && (first <= 2 || last >= size - 2))
++			{
++				a = from;
++				b = to;
++			}
++			float each = (end - start) / (to - from);
++			low = (start + (Math.Clamp(a, from, to) - from) * each) * scale + move + view;
++			high = (start + (Math.Clamp(b, from, to) - from) * each) * scale + move + view;
++			if (low > high)
++			{
++				(low, high) = (high, low);
++			}
++			return low > -1e6f && high < 1e6f;
++		}
++
++		/* Tells the current target where the images go. */
++		private unsafe void SayWhere(TargetContents contents)
++		{
++			if (customEffect != null || !IsFlat())
++			{
++				contents.FillAll();
++				return;
++			}
++			float* x = stackalloc float[4];
++			float* y = stackalloc float[4];
++			float left = float.MaxValue, top = float.MaxValue, right = float.MinValue, bottom = float.MinValue;
++			for (int i = 0; i < numSprites; i += 1)
++			{
++				Place(i, x, y, out _, out _);
++				for (int k = 0; k < 4; k += 1)
++				{
++					// Written so that what is not a number stays in the result
++					float px = x[k] * transformMatrix.M11 + y[k] * transformMatrix.M21 + transformMatrix.M41;
++					float py = x[k] * transformMatrix.M12 + y[k] * transformMatrix.M22 + transformMatrix.M42;
++					left = Math.Min(left, px);
++					right = Math.Max(right, px);
++					top = Math.Min(top, py);
++					bottom = Math.Max(bottom, py);
++				}
++			}
++			Viewport view = GraphicsDevice.Viewport;
++			contents.Fill(left + view.X, top + view.Y, right + view.X, bottom + view.Y);
++		}
++
++		/* Horizon port: whether there is nothing to draw, see TargetContents. */
++		private bool ChangesNothing()
++		{
++			RenderTarget2D image = textureInfo[0] as RenderTarget2D;
++			if (image == null || image.state == null || customEffect != null)
++			{
++				return false;
++			}
++			for (int i = 1; i < numSprites; i += 1)
++			{
++				if (textureInfo[i] != image)
++				{
++					return false;
++				}
++			}
++			TargetContents contents = GraphicsDevice.Contents;
++			if (	contents.IsEmpty(image, blendState, depthStencilState) ||
++				(	numSprites == 1 &&
++					sortMode == SpriteSortMode.Deferred &&
++					IsWholeAtOrigin(image) &&
++					contents.Copy(image, blendState, depthStencilState, rasterizerState)	)	)
++			{
++				// As if it had been drawn
++				GraphicsDevice.Textures[0] = image;
++				return true;
++			}
++			return false;
++		}
++
++		/* Whether the only sprite is this image as it is, from the top left corner. */
++		private unsafe bool IsWholeAtOrigin(Texture2D image)
++		{
++			if (	transformMatrix.M11 != 1.0f || transformMatrix.M12 != 0.0f || transformMatrix.M14 != 0.0f ||
++				transformMatrix.M21 != 0.0f || transformMatrix.M22 != 1.0f || transformMatrix.M24 != 0.0f ||
++				transformMatrix.M43 != 0.0f || transformMatrix.M44 != 1.0f	)
++			{
++				return false;
++			}
++
++			float x, y;
++			if (recording)
++			{
++				ref SpriteRecord record = ref records[0];
++				if (record.How == 0)
++				{
++					if (	record.Color != uint.MaxValue ||
++						record.W != image.Width || record.H != image.Height ||
++						record.OriginX != 0.0f || record.OriginY != 0.0f ||
++						record.Rotation != 0.0f || record.Depth != 0.0f ||
++						record.SourceX != 0 || record.SourceY != 0 ||
++						record.SourceW != image.Width || record.SourceH != image.Height	)
++					{
++						return false;
++					}
++					x = record.X;
++					y = record.Y;
++				}
++				else if (record.How == 256u)
++				{
++					// The other layout, see PushSprite
++					fixed (SpriteRecord* r = &record)
++					{
++						float* n = (float*) r;
++						if (	((uint*) r)[13] != uint.MaxValue ||
++							n[0] != 0.0f || n[1] != 0.0f || n[2] != 1.0f || n[3] != 1.0f ||
++							n[6] != image.Width || n[7] != image.Height ||
++							n[8] != 0.0f || n[9] != 0.0f ||
++							n[10] != 0.0f || n[11] != 1.0f || n[12] != 0.0f	)
++						{
++							return false;
++						}
++						x = n[4];
++						y = n[5];
++					}
++				}
++				else
++				{
++					return false;
++				}
++			}
++			else
++			{
++				ref VertexPositionColorTexture4 sprite = ref vertexInfo[0];
++				if (	sprite.Color0.PackedValue != uint.MaxValue ||
++					sprite.Position0.Z != 0.0f ||
++					sprite.Position1.X != sprite.Position0.X + image.Width ||
++					sprite.Position1.Y != sprite.Position0.Y ||
++					sprite.Position2.X != sprite.Position0.X ||
++					sprite.Position2.Y != sprite.Position0.Y + image.Height ||
++					sprite.TextureCoordinate0 != Vector2.Zero ||
++					sprite.TextureCoordinate3 != Vector2.One	)
++				{
++					return false;
++				}
++				x = sprite.Position0.X;
++				y = sprite.Position0.Y;
++			}
++			return x + transformMatrix.M41 == 0.0f && y + transformMatrix.M42 == 0.0f;
++		}
++
++		private unsafe void DrawRuns()
++		{
++			if (runCount == 0)
++			{
++				return;
++			}
++			bool drawn;
++			fixed (FNA3D.FNA3D_SpriteRunEXT* r = &runs[0])
++			{
++				drawn = GraphicsDevice.DrawSpriteRunsEXT(r, runCount);
++			}
++			if (!drawn)
++			{
++				// Not on this device: one by one, now and from now on.
++				int next = runTextures;
++				for (int i = runCount - 1; i >= 0; i -= 1)
++				{
++					next -= runs[i].spriteCount;
++				}
++				for (int i = 0; i < runCount; i += 1)
++				{
++					DrawPrimitives(textureInfo[next], runs[i].firstSprite, runs[i].spriteCount);
++					next += runs[i].spriteCount;
++				}
++				runs = null;
++			}
++			runCount = 0;
+ 		}
+ 
+ 		private unsafe int UpdateVertexBuffer(int start, int count)
+@@ -1310,6 +2050,21 @@ namespace Microsoft.Xna.Framework.Graphics
+ 				options = SetDataOptions.NoOverwrite;
+ 			}
+ 
++			if (recording)
++			{
++				fixed (SpriteRecord* r = &records[start])
++				{
++					vertexBuffer.SetSpriteDataEXT(
++						offset * VertexPositionColorTexture4.RealStride,
++						(IntPtr) r,
++						count,
++						options
++					);
++				}
++				bufferOffset = offset + count;
++				return offset;
++			}
++
+ 			fixed (VertexPositionColorTexture4* p = &vertexInfo[start])
+ 			{
+ 				/* We use Discard here because the last batch
+@@ -1558,6 +2313,21 @@ namespace Microsoft.Xna.Framework.Graphics
+ 
+ 		#endregion
+ 
++		#region Private SpriteRecord Container Type
++
++		/* host/sprites.c reads this: the two layouts there are the same 64 bytes. */
++		[StructLayout(LayoutKind.Sequential, Size = 64)]
++		private struct SpriteRecord
++		{
++			public float X, Y, W, H, OriginX, OriginY, Rotation, Depth;
++			public uint Color, Texture;
++			public int SourceX, SourceY, SourceW, SourceH;
++			/* The same place for both layouts: it tells which one this is. */
++			public uint How;
++		}
++
++		#endregion
++
+ 		#region Private SpriteInfo Container Type
+ 
+ 		[StructLayout(LayoutKind.Sequential, Pack = 1)]
+diff --git a/src/Graphics/TargetContents.cs b/src/Graphics/TargetContents.cs
+new file mode 100644
+index 0000000000000000000000000000000000000000..875534a7728d48194de2cbb4941c0107a717aa98
+--- /dev/null
++++ b/src/Graphics/TargetContents.cs
+@@ -0,0 +1,1178 @@
++#region Using Statements
++using System;
++using System.Collections.Generic;
++#endregion
++
++namespace Microsoft.Xna.Framework.Graphics
++{
++	/* Horizon port: what is known about the content of the render targets and of the
++	 * screen, to skip the work that changes nothing.
++	 *
++	 * - A clear waits for the first draw. If a full copy comes first, it is not needed;
++	 *   if the target already has this color everywhere, it is not needed either.
++	 * - A copy of a whole target to another one copies nothing: both use the same
++	 *   texture, until something is drawn to one of them. That one then takes back a
++	 *   texture of its own, and only gets the copy if it needs it.
++	 * - A copy of a whole target to the screen waits too, for the same reasons.
++	 * - Drawing a target that is empty does nothing.
++	 * - Where something was drawn since a target was cleared to nothing is noted, for the
++	 *   large ones. Drawing that target, as the game does with its texts for each
++	 *   picture, then stops around this part.
++	 * - Some mods draw into targets that are the screen and a margin around it, and then
++	 *   show them from the top left corner. Once this is all that happened to a target for
++	 *   a while, what is drawn to it stops where the screen does.
++	 *
++	 * Everything here is for the thread of the device, except for Leave.
++	 */
++	internal sealed unsafe class TargetContents
++	{
++		#region Internal Container Types
++
++		/* A texture that several targets use, and those they do not use meanwhile:
++		 * one less than there are targets.
++		 */
++		internal sealed class Storage
++		{
++			public readonly List<IntPtr> Spares = new List<IntPtr>();
++		}
++
++		internal sealed class Turn
++		{
++			// What is drawn, from the top left corner. 0: everything
++			public int LimitW, LimitH;
++			// What was read of it lately
++			public int NeedW, NeedH;
++			// Nobody ever reads it, as far as we know.
++			public bool Unread;
++		}
++
++		/* Only for targets that have nothing but one level of Color. */
++		internal sealed class State
++		{
++			public Storage Shared;
++			// Every point is this color
++			public bool Solid;
++			public Vector4 Color;
++			// Every alpha is 1
++			public bool Opaque;
++			// Every alpha is 1, but this is not what the texture has
++			public bool View;
++			// Every point is zero, except maybe in this part. Right <= Left: nowhere
++			public bool Sparse;
++			public int Left, Top, Right, Bottom;
++
++			// One picture out of two: some mods swap two targets each time.
++			public readonly Turn[] Turns = new Turn[] { new Turn(), new Turn() };
++			// The last picture that drew to it, and the last one that cleared it
++			public int LastDrawn = -2, LastCleared = -2;
++			// How many pictures have to agree, and since when they do
++			public int Patience = 30, Since;
++		}
++
++		#endregion
++
++		#region Internal Variables
++
++		// Without this, everything is done as it is asked.
++		public readonly bool Enabled;
++
++		// Something has to be done before the next draw.
++		public bool Watch;
++
++		// Some targets are larger than the screen.
++		public bool Large;
++
++		// A SpriteBatch draws, and has said what it reads.
++		public bool Batch;
++
++		// The current target has a limit, or the scissor of the last one is still there.
++		public bool Limited;
++
++		// The current target is Sparse: who draws has to say where.
++		public bool Partly;
++
++		#endregion
++
++		#region Private Variables
++
++		private readonly GraphicsDevice device;
++		private readonly int thread = Environment.CurrentManagedThreadId;
++		private readonly object gate = new object();
++
++		// The current targets still have to be cleared
++		private bool targetClear;
++		private Vector4 targetColor;
++		// The textures of the current targets are not those that GL has
++		private bool stale;
++
++		// What still has to be cleared on the screen
++		private ClearOptions screenClear;
++		private Vector4 screenColor;
++		private int screenStencil;
++		// Every point of the screen is screenColor
++		private bool screenSolid;
++		// The depth is the same everywhere on the screen
++		private bool depthKnown;
++		private float screenDepth;
++		// The texture that still has to be copied to the screen
++		private IntPtr screenCopy;
++		private bool screenCopyView;
++
++		// Draws always go up to the edges
++		private readonly bool whole = Environment.GetEnvironmentVariable("FNA3D_WHOLE_TARGETS") == "1";
++		private Turn limit;
++
++		// The next draw is only for this part.
++		private bool clipped;
++		private Rectangle clip;
++
++		#endregion
++
++		#region Constructor
++
++		public TargetContents(GraphicsDevice graphicsDevice)
++		{
++			device = graphicsDevice;
++			Enabled = (
++				Environment.GetEnvironmentVariable("FNA3D_EVERY_COPY") != "1" &&
++				FNA3D.FNA3D_SupportsCopyTargetEXT(graphicsDevice.GLDevice) != 0
++			);
++			Watch = Enabled;
++		}
++
++		#endregion
++
++		#region Clears
++
++		/* Returns false if the clear has to be done now, by the caller. */
++		public bool Clear(ClearOptions options, ref Vector4 color, float depth, int stencil)
++		{
++			if (!Enabled)
++			{
++				return false;
++			}
++
++			bool target = (options & ClearOptions.Target) != 0;
++			int count = device.renderTargetCount;
++			if (count == 0)
++			{
++				if (!ScreenKnown())
++				{
++					return false;
++				}
++				if (target)
++				{
++					screenCopy = IntPtr.Zero;
++					screenColor = color;
++					screenSolid = true;
++				}
++				if ((options & ClearOptions.DepthBuffer) != 0)
++				{
++					screenDepth = depth;
++					depthKnown = true;
++				}
++				if ((options & ClearOptions.Stencil) != 0)
++				{
++					screenStencil = stencil;
++				}
++				screenClear |= options;
++				Watch = true;
++				return true;
++			}
++
++			if (!target)
++			{
++				return false;
++			}
++			bool all = true, same = true;
++			for (int i = 0; i < count; i += 1)
++			{
++				State state = StateOf(i);
++				if (state == null)
++				{
++					all = false;
++					continue;
++				}
++				state.LastCleared = Texture.pictures;
++				if (!state.Solid || state.Color != color)
++				{
++					same = false;
++				}
++			}
++			if (all && same)
++			{
++				return true;
++			}
++			for (int i = 0; i < count; i += 1)
++			{
++				State state = StateOf(i);
++				if (state != null)
++				{
++					Own((RenderTarget2D) device.renderTargetBindings[i].RenderTarget, false);
++					state.Solid = true;
++					state.Color = color;
++					state.Opaque = color.W >= 1.0f;
++					state.Sparse = color == Vector4.Zero;
++					state.Left = state.Top = int.MaxValue;
++					state.Right = state.Bottom = 0;
++				}
++			}
++			if (!all)
++			{
++				Refresh();
++				return false;
++			}
++			targetClear = true;
++			targetColor = color;
++			Watch = true;
++			return true;
++		}
++
++		#endregion
++
++		#region Draws
++
++		/* Before anything is drawn to the current targets. */
++		public void BeforeDraw(BlendState blend, DepthStencilState depthStencil)
++		{
++			int count = device.renderTargetCount;
++			limit = null;
++			Partly = false;
++			if (count == 0)
++			{
++				bool depth = depthStencil.state.depthBufferEnable == 1;
++				FlushScreen(depth || depthStencil.state.stencilEnable == 1);
++				screenSolid = false;
++				if (	depth &&
++					depthStencil.state.depthBufferWriteEnable == 1 &&
++					(	screenDepth != 0.0f ||
++						depthStencil.state.depthBufferFunction != CompareFunction.LessEqual	)	)
++				{
++					// Where it is 0, only another 0 can be written
++					depthKnown = false;
++				}
++				return;
++			}
++
++			bool keepsOpaque = count == 1 && KeepsOpaque(ref blend.state);
++			for (int i = 0; i < count; i += 1)
++			{
++				State state = StateOf(i);
++				if (state != null)
++				{
++					Own((RenderTarget2D) device.renderTargetBindings[i].RenderTarget, true);
++					state.Solid = false;
++					state.Opaque &= keepsOpaque;
++					state.Sparse &= count == 1 && IsWide(device.renderTargetBindings[i].RenderTarget as RenderTarget2D);
++					Partly |= state.Sparse;
++				}
++			}
++			FlushTargets();
++			if (Large && count == 1)
++			{
++				RenderTarget2D target = device.renderTargetBindings[0].RenderTarget as RenderTarget2D;
++				Turn turn = target?.state != null ? Drawn(target) : null;
++				if (turn != null && turn.LimitW != 0)
++				{
++					limit = turn;
++					Limited = true;
++				}
++			}
++			// Another blend state will bring us back here.
++			Watch = false;
++		}
++
++		/* The rasterizer state and the scissor for a target with a limit, or after one. */
++		public void ApplyLimit(ref FNA3D.FNA3D_RasterizerState rasterizer)
++		{
++			Rectangle scissor = device.ScissorRectangle;
++			bool some = limit != null && limit.LimitW != 0;
++			if (!some && !clipped)
++			{
++				Limited = false;
++				FNA3D.FNA3D_SetScissorRect(device.GLDevice, ref scissor);
++				FNA3D.FNA3D_ApplyRasterizerState(device.GLDevice, ref rasterizer);
++				return;
++			}
++			FNA3D.FNA3D_RasterizerState limited = rasterizer;
++			if (limited.scissorTestEnable == 0)
++			{
++				scissor = new Rectangle(0, 0, int.MaxValue, int.MaxValue);
++			}
++			limited.scissorTestEnable = 1;
++			long right = (long) scissor.X + scissor.Width, bottom = (long) scissor.Y + scissor.Height;
++			if (some)
++			{
++				right = Math.Min(right, limit.LimitW);
++				bottom = Math.Min(bottom, limit.LimitH);
++			}
++			if (clipped)
++			{
++				scissor.X = Math.Max(scissor.X, clip.X);
++				scissor.Y = Math.Max(scissor.Y, clip.Y);
++				right = Math.Min(right, clip.Right);
++				bottom = Math.Min(bottom, clip.Bottom);
++			}
++			scissor.Width = (int) Math.Max(right - scissor.X, 0);
++			scissor.Height = (int) Math.Max(bottom - scissor.Y, 0);
++			FNA3D.FNA3D_SetScissorRect(device.GLDevice, ref scissor);
++			FNA3D.FNA3D_ApplyRasterizerState(device.GLDevice, ref limited);
++		}
++
++		/* Whether drawing this image, once or many times, any way, changes nothing. */
++		public bool IsEmpty(RenderTarget2D image, BlendState blend, DepthStencilState depthStencil)
++		{
++			State state = image.state;
++			return	Enabled &&
++				state != null &&
++				state.Solid &&
++				state.Color == Vector4.Zero &&
++				ZeroDoesNothing(image, blend, depthStencil);
++		}
++
++		/* Whether the points of this image that are zero change nothing when they are drawn. */
++		private bool ZeroDoesNothing(RenderTarget2D image, BlendState blend, DepthStencilState depthStencil)
++		{
++			int count = device.renderTargetCount;
++			if (count > 1)
++			{
++				return false;
++			}
++
++			ref FNA3D.FNA3D_BlendState b = ref blend.state;
++			if (	b.colorBlendFunction != BlendFunction.Add ||
++				!KeepsUnderNothing(b.colorDestinationBlend)	)
++			{
++				return false;
++			}
++			ref FNA3D.FNA3D_DepthStencilState d = ref depthStencil.state;
++			if (count == 0)
++			{
++				// Nobody sees the alpha of the screen.
++				return	d.stencilEnable == 0 && (
++						d.depthBufferEnable == 0 ||
++						d.depthBufferWriteEnable == 0 ||
++						(	depthKnown &&
++							screenDepth == 0.0f &&
++							d.depthBufferFunction == CompareFunction.LessEqual	)
++					);
++			}
++			return	StateOf(0) != null &&
++				device.renderTargetBindings[0].RenderTarget != image &&
++				b.alphaBlendFunction == BlendFunction.Add &&
++				KeepsUnderNothing(b.alphaDestinationBlend);
++		}
++
++		/* The image is drawn as it is, from the top left corner, at a depth of 0.
++		 * Returns true if this has been taken care of.
++		 */
++		public bool Copy(
++			RenderTarget2D image,
++			BlendState blend,
++			DepthStencilState depthStencil,
++			RasterizerState rasterizer
++		) {
++			State from = image.state;
++			int count = device.renderTargetCount;
++			if (!Enabled || from == null || count > 1)
++			{
++				return false;
++			}
++
++			// The whole target, and nothing else, is covered.
++			RenderTarget2D into = null;
++			int width, height;
++			if (count == 0)
++			{
++				if (!ScreenKnown())
++				{
++					return false;
++				}
++				width = device.PresentationParameters.BackBufferWidth;
++				height = device.PresentationParameters.BackBufferHeight;
++				if (image.Width < width || image.Height < height)
++				{
++					return false;
++				}
++			}
++			else
++			{
++				if (StateOf(0) == null)
++				{
++					return false;
++				}
++				into = (RenderTarget2D) device.renderTargetBindings[0].RenderTarget;
++				width = into.Width;
++				height = into.Height;
++				if (into == image || image.Width != width || image.Height != height)
++				{
++					return false;
++				}
++			}
++			Viewport view = device.Viewport;
++			if (	view.X != 0 || view.Y != 0 ||
++				view.Width != width || view.Height != height ||
++				view.MinDepth != 0.0f	)
++			{
++				return false;
++			}
++			if (	rasterizer.CullMode == CullMode.CullClockwiseFace ||
++				rasterizer.FillMode != FillMode.Solid ||
++				rasterizer.DepthBias != 0.0f ||
++				rasterizer.SlopeScaleDepthBias != 0.0f	)
++			{
++				return false;
++			}
++			if (	rasterizer.ScissorTestEnable &&
++				device.ScissorRectangle != new Rectangle(0, 0, width, height)	)
++			{
++				return false;
++			}
++
++			// The result is the image itself, or the image with an alpha of 1.
++			bool opaque;
++			if (count == 0)
++			{
++				if (!Replaces(ref blend.state, from.Opaque, screenSolid, ref screenColor, out opaque))
++				{
++					return false;
++				}
++			}
++			else
++			{
++				State under = into.state;
++				if (!Replaces(ref blend.state, from.Opaque, under.Solid, ref under.Color, out opaque))
++				{
++					return false;
++				}
++			}
++
++			if (count == 0)
++			{
++				ref FNA3D.FNA3D_DepthStencilState d = ref depthStencil.state;
++				if (d.stencilEnable == 1)
++				{
++					return false;
++				}
++				if (d.depthBufferEnable == 1)
++				{
++					if (	!depthKnown ||
++						screenDepth < 0.0f ||
++						d.depthBufferFunction != CompareFunction.LessEqual	)
++					{
++						return false;
++					}
++					if (d.depthBufferWriteEnable == 1 && screenDepth != 0.0f)
++					{
++						screenDepth = 0.0f;
++						screenClear |= ClearOptions.DepthBuffer;
++					}
++				}
++			}
++
++			if (from.Solid)
++			{
++				Vector4 color = from.Color;
++				if (opaque)
++				{
++					color.W = 1.0f;
++				}
++				return Clear(ClearOptions.Target, ref color, 0.0f, 0);
++			}
++
++			if (count == 0)
++			{
++				screenCopy = image.texture;
++				screenCopyView = opaque || from.View;
++				screenClear &= ~ClearOptions.Target;
++				screenSolid = false;
++			}
++			else
++			{
++				Share(into, image);
++				State state = into.state;
++				state.Solid = false;
++				state.Opaque = opaque || from.Opaque;
++				state.View = opaque || from.View;
++				state.Sparse = from.Sparse && !state.View;
++				state.Left = from.Left;
++				state.Top = from.Top;
++				state.Right = from.Right;
++				state.Bottom = from.Bottom;
++				// What had to be cleared is covered.
++				targetClear = false;
++				device.ImageChanged(into);
++			}
++			Watch = true;
++			return true;
++		}
++
++		#endregion
++
++		#region Parts
++
++		/* The small ones have thousands of images, and cost nothing to draw. */
++		private bool IsWide(RenderTarget2D target)
++		{
++			return	target != null &&
++				target.Width * 2 >= device.PresentationParameters.BackBufferWidth &&
++				target.Height * 2 >= device.PresentationParameters.BackBufferHeight;
++		}
++
++		/* Whether the current target wants to know where it is drawn to. */
++		public bool AsksWhere()
++		{
++			return	Enabled &&
++				device.renderTargetCount == 1 &&
++				StateOf(0) is State state &&
++				state.Sparse &&
++				device.renderTargetBindings[0].RenderTarget is RenderTarget2D target &&
++				IsWide(target) &&
++				(state.Left > 0 || state.Top > 0 || state.Right < target.Width || state.Bottom < target.Height);
++		}
++
++		/* Something is drawn there, and nowhere else. */
++		public void Fill(float left, float top, float right, float bottom)
++		{
++			State state = StateOf(0);
++			if (!(left > -1e6f && top > -1e6f && right < 1e6f && bottom < 1e6f))
++			{
++				state.Sparse = false;
++				return;
++			}
++			int l = (int) Math.Floor(left) - 1, t = (int) Math.Floor(top) - 1;
++			int r = (int) Math.Ceiling(right) + 1, b = (int) Math.Ceiling(bottom) + 1;
++			if (clipped)
++			{
++				l = Math.Max(l, clip.X);
++				t = Math.Max(t, clip.Y);
++				r = Math.Min(r, clip.Right);
++				b = Math.Min(b, clip.Bottom);
++			}
++			if (l < r && t < b)
++			{
++				state.Left = Math.Min(state.Left, l);
++				state.Top = Math.Min(state.Top, t);
++				state.Right = Math.Max(state.Right, r);
++				state.Bottom = Math.Max(state.Bottom, b);
++			}
++		}
++
++		/* Something is drawn, and nobody said where. */
++		public void FillAll()
++		{
++			Partly = false;
++			if (device.renderTargetCount == 1 && StateOf(0) is State state)
++			{
++				state.Sparse = false;
++			}
++		}
++
++		/* The part of this image that has to be drawn. Returns false if it is all of it. */
++		public bool PartOf(RenderTarget2D image, BlendState blend, DepthStencilState depthStencil, out Rectangle part)
++		{
++			State state = image.state;
++			part = Rectangle.Empty;
++			if (	!Enabled ||
++				state == null ||
++				!state.Sparse ||
++				!IsWide(image) ||
++				!ZeroDoesNothing(image, blend, depthStencil)	)
++			{
++				return false;
++			}
++			if (state.Left < state.Right && state.Top < state.Bottom)
++			{
++				part = new Rectangle(state.Left, state.Top, state.Right - state.Left, state.Bottom - state.Top);
++			}
++			return true;
++		}
++
++		/* The game draws its interface over the whole screen, and writes a depth of 0
++		 * everywhere at the same time. Whether this keeps us from drawing only a part.
++		 */
++		public bool NeedsDepth(RenderTarget2D image, DepthStencilState depthStencil)
++		{
++			State state = image?.state;
++			if (	state == null ||
++				!state.Sparse ||
++				!Enabled ||
++				device.renderTargetCount != 0 ||
++				!IsWide(image) ||
++				!ScreenKnown() ||
++				device.PresentationParameters.DepthStencilFormat == DepthFormat.None	)
++			{
++				return false;
++			}
++			ref FNA3D.FNA3D_DepthStencilState d = ref depthStencil.state;
++			return	d.stencilEnable == 0 &&
++				d.depthBufferEnable == 1 &&
++				d.depthBufferWriteEnable == 1 &&
++				d.depthBufferFunction == CompareFunction.LessEqual &&
++				!(depthKnown && screenDepth == 0.0f);
++		}
++
++		/* The depth of the whole screen becomes 0, without drawing. */
++		public void ZeroDepth()
++		{
++			screenDepth = 0.0f;
++			depthKnown = true;
++			screenClear |= ClearOptions.DepthBuffer;
++			Watch = true;
++		}
++
++		/* What is drawn from now on is only for this part of the target. */
++		public void Clip(float left, float top, float right, float bottom)
++		{
++			clip.X = (int) Math.Floor(left) - 1;
++			clip.Y = (int) Math.Floor(top) - 1;
++			clip.Width = (int) Math.Ceiling(right) + 1 - clip.X;
++			clip.Height = (int) Math.Ceiling(bottom) + 1 - clip.Y;
++			clipped = true;
++			Limited = true;
++		}
++
++		public void Unclip()
++		{
++			clipped = false;
++		}
++
++		#endregion
++
++		#region Reads
++
++		private bool IsLarge(Texture2D image)
++		{
++			return	image.Width > device.PresentationParameters.BackBufferWidth ||
++				image.Height > device.PresentationParameters.BackBufferHeight;
++		}
++
++		/* This target gets something new. */
++		private Turn Drawn(RenderTarget2D target)
++		{
++			State state = target.state;
++			Turn turn = state.Turns[Texture.pictures & 1];
++			if (state.LastDrawn == Texture.pictures)
++			{
++				return turn;
++			}
++			// Only for what is made again for each picture: somebody who comes for the rest
++			// has it in the next one. Not if this was the last time that it was made: then
++			// the margin stays as it is, and a mod that shows it moved later would see it.
++			bool always = state.LastDrawn == Texture.pictures - 1 && !whole && IsLarge(target);
++			state.LastDrawn = Texture.pictures;
++			if (always && Texture.pictures - state.Since < state.Patience)
++			{
++				return turn;
++			}
++			state.Since = Texture.pictures;
++			foreach (Turn each in state.Turns)
++			{
++				bool some = always && each.NeedW > 0 && each.NeedH > 0 && (each.NeedW < target.Width || each.NeedH < target.Height);
++				if (some && each.LimitW == 0)
++				{
++					FNALoggerEXT.LogInfo("Target of " + target.Width + "x" + target.Height + ": only " + each.NeedW + "x" + each.NeedH + " is seen" + (each == turn ? "" : ", next time"));
++				}
++				// The filter may read one more point.
++				each.LimitW = some ? Math.Min(each.NeedW + 1, target.Width) : 0;
++				each.LimitH = some ? Math.Min(each.NeedH + 1, target.Height) : 0;
++				each.Unread = always && each.NeedW == 0;
++				each.NeedW = each.NeedH = 0;
++			}
++			return turn;
++		}
++
++
++		/* This image is about to be read: as it is, from the top left corner of what is
++		 * drawn, or in any other way.
++		 */
++		public void Read(Texture image, bool asItIs)
++		{
++			if (image is not RenderTarget2D target || target.state == null || !IsLarge(target))
++			{
++				return;
++			}
++			State state = target.state;
++			int width = target.Width, height = target.Height;
++			if (asItIs && device.renderTargetCount < 2)
++			{
++				Viewport view = device.Viewport;
++				if (view.X >= 0 && view.Y >= 0)
++				{
++					int right = view.X + view.Width, bottom = view.Y + view.Height;
++					if (device.renderTargetCount == 0)
++					{
++						right = Math.Min(right, device.PresentationParameters.BackBufferWidth);
++						bottom = Math.Min(bottom, device.PresentationParameters.BackBufferHeight);
++					}
++					else if (	device.renderTargetBindings[0].RenderTarget is RenderTarget2D into &&
++							into.state != null	)
++					{
++						Turn turn = Drawn(into);
++						if (turn.LimitW != 0)
++						{
++							right = Math.Min(right, turn.LimitW);
++							bottom = Math.Min(bottom, turn.LimitH);
++						}
++						else if (turn.Unread && turn.NeedW == 0)
++						{
++							// This copy is for nobody. It should not keep the margin of the other one alive.
++							right = Math.Min(right, device.PresentationParameters.BackBufferWidth);
++							bottom = Math.Min(bottom, device.PresentationParameters.BackBufferHeight);
++						}
++					}
++					width = Math.Min(width, Math.Max(right - view.X, 0));
++					height = Math.Min(height, Math.Max(bottom - view.Y, 0));
++				}
++			}
++			bool missed = false;
++			for (int i = 0; i < 2; i += 1)
++			{
++				// What was there before this picture is only there if nobody cleared it.
++				if (i == (state.LastDrawn & 1) || state.LastCleared != state.LastDrawn)
++				{
++					Turn turn = state.Turns[i];
++					turn.NeedW = Math.Max(turn.NeedW, width);
++					turn.NeedH = Math.Max(turn.NeedH, height);
++					missed |= turn.LimitW != 0 && (width > turn.LimitW || height > turn.LimitH);
++				}
++			}
++			if (missed)
++			{
++				// The next pictures have everything again, and for longer.
++				state.Turns[0].LimitW = state.Turns[0].LimitH = 0;
++				state.Turns[1].LimitW = state.Turns[1].LimitH = 0;
++				state.Since = Texture.pictures;
++				state.Patience = Math.Min(state.Patience * 4, 1 << 20);
++			}
++		}
++
++		/* Before an effect reads this image. Returns false if another image it reads at
++		 * the same time had to get a texture of its own: everything has to be set again.
++		 */
++		public bool BeforeRead(Texture image, TextureCollection textures, TextureCollection vertexTextures)
++		{
++			State state = image is RenderTarget2D target ? target.state : null;
++			if (state == null)
++			{
++				return true;
++			}
++			if (	!Apart(image, state, textures) ||
++				!Apart(image, state, vertexTextures)	)
++			{
++				return false;
++			}
++			FNA3D.FNA3D_SetTextureOpaqueEXT(
++				device.GLDevice,
++				image.texture,
++				(byte) (state.View ? 1 : 0)
++			);
++			return true;
++		}
++
++		/* GL can only read a texture one way at a time. */
++		private bool Apart(Texture image, State state, TextureCollection others)
++		{
++			for (int i = 0; i < others.Count; i += 1)
++			{
++				if (	others[i] is RenderTarget2D other &&
++					other != image &&
++					other.state != null &&
++					other.texture == image.texture &&
++					other.state.View != state.View	)
++				{
++					Own(state.View ? (RenderTarget2D) image : other, true);
++					return false;
++				}
++			}
++			return true;
++		}
++
++		/* Before the game itself reads or writes the points of an image. */
++		public void BeforeData(Texture image, bool write)
++		{
++			State state = image is RenderTarget2D target ? target.state : null;
++			if (state == null)
++			{
++				return;
++			}
++			if (Environment.CurrentManagedThreadId == thread)
++			{
++				Read(image, false);
++				if (targetClear)
++				{
++					FlushTargets();
++				}
++				if (write || state.View)
++				{
++					Own((RenderTarget2D) image, true);
++				}
++			}
++			if (write)
++			{
++				state.Solid = false;
++				state.Opaque = false;
++				state.Sparse = false;
++			}
++		}
++
++		#endregion
++
++		#region Changes of Target
++
++		public void BeforeSwitch()
++		{
++			if (targetClear)
++			{
++				FlushTargets();
++			}
++			stale = false;
++			limit = null;
++		}
++
++		/* Before the screen is shown or read. */
++		public void BeforeScreen()
++		{
++			if (screenCopy != IntPtr.Zero || (screenClear & ClearOptions.Target) != 0)
++			{
++				FlushScreen(false);
++			}
++		}
++
++		public void AfterPresent()
++		{
++			// The next screen is another one, only the depth stays.
++			screenSolid = false;
++
++			// An image that stays in its place is still in use, even when nobody sets it again.
++			Texture.pictures += 1;
++			for (int i = 0; i < device.Textures.Count; i += 1)
++			{
++				Texture bound = device.Textures[i];
++				if (bound != null)
++				{
++					bound.lastDrawn = Texture.pictures;
++					if (Large && i > 0)
++					{
++						Read(bound, false);
++					}
++				}
++			}
++			for (int i = 0; Large && i < device.VertexTextures.Count; i += 1)
++			{
++				Read(device.VertexTextures[i], false);
++			}
++		}
++
++		public void BeforeReset()
++		{
++			if (Enabled)
++			{
++				FlushScreen(true);
++				screenSolid = false;
++				depthKnown = false;
++				// The next screen may be smaller than those that exist.
++				Large = true;
++			}
++		}
++
++		/* Before something draws to this target without the device knowing. */
++		public void BeforeUnknown(RenderTarget2D target)
++		{
++			if (!Enabled)
++			{
++				return;
++			}
++			FlushScreen(true);
++			screenSolid = false;
++			depthKnown = false;
++			for (int i = 0; i < device.renderTargetCount; i += 1)
++			{
++				if (StateOf(i) != null)
++				{
++					Own((RenderTarget2D) device.renderTargetBindings[i].RenderTarget, true);
++				}
++			}
++			FlushTargets();
++			if (target.state != null)
++			{
++				Own(target, false);
++				target.state.Solid = false;
++				target.state.Opaque = false;
++				target.state.Sparse = false;
++			}
++		}
++
++		/* The target is not used anymore: its texture will be deleted, unless others
++		 * need it. This one may come from any thread.
++		 */
++		public void Leave(RenderTarget2D target)
++		{
++			State state = target.state;
++			if (state == null)
++			{
++				return;
++			}
++			lock (gate)
++			{
++				if (state.Shared != null && state.Shared.Spares.Count > 0)
++				{
++					target.texture = Take(state.Shared);
++				}
++				else if (	target.texture == screenCopy &&
++						screenCopy != IntPtr.Zero &&
++						Environment.CurrentManagedThreadId == thread	)
++				{
++					/* From another thread, the texture stays until the
++					 * next picture is shown.
++					 */
++					FlushScreenCopy();
++				}
++				state.Shared = null;
++			}
++		}
++
++		#endregion
++
++		#region Private Methods
++
++		private State StateOf(int index)
++		{
++			return device.renderTargetBindings[index].RenderTarget is RenderTarget2D target ? target.state : null;
++		}
++
++		private bool ScreenKnown()
++		{
++			return device.PresentationParameters.MultiSampleCount <= 1;
++		}
++
++		private static IntPtr Take(Storage storage)
++		{
++			int last = storage.Spares.Count - 1;
++			IntPtr texture = storage.Spares[last];
++			storage.Spares.RemoveAt(last);
++			return texture;
++		}
++
++		/* The target is about to change: nobody else can use its texture. */
++		private void Own(RenderTarget2D target, bool keep)
++		{
++			State state = target.state;
++			if (	state.Shared == null &&
++				!state.View &&
++				target.texture != screenCopy	)
++			{
++				return;
++			}
++			lock (gate)
++			{
++				if (state.Shared != null && state.Shared.Spares.Count > 0)
++				{
++					IntPtr texture = Take(state.Shared);
++					if (keep)
++					{
++						CopyTarget(target.texture, texture, target.Width, target.Height, state.View);
++					}
++					target.texture = texture;
++					stale = true;
++					Watch = true;
++				}
++				else
++				{
++					if (target.texture == screenCopy)
++					{
++						FlushScreenCopy();
++					}
++					if (keep && state.View)
++					{
++						CopyTarget(target.texture, target.texture, target.Width, target.Height, true);
++					}
++				}
++				state.Shared = null;
++				state.View = false;
++			}
++			device.ImageChanged(target);
++		}
++
++		/* From now on, both use the texture of the second one. */
++		private void Share(RenderTarget2D into, RenderTarget2D image)
++		{
++			if (into.texture != image.texture)
++			{
++				lock (gate)
++				{
++					State state = into.state;
++					IntPtr unused;
++					if (state.Shared != null && state.Shared.Spares.Count > 0)
++					{
++						unused = Take(state.Shared);
++					}
++					else
++					{
++						unused = into.texture;
++						if (unused == screenCopy)
++						{
++							FlushScreenCopy();
++						}
++					}
++					if (image.state.Shared == null)
++					{
++						image.state.Shared = new Storage();
++					}
++					image.state.Shared.Spares.Add(unused);
++					state.Shared = image.state.Shared;
++					into.texture = image.texture;
++				}
++			}
++			stale = true;
++			into.shared = true;
++			image.shared = true;
++		}
++
++		private void FlushTargets()
++		{
++			if (stale)
++			{
++				Refresh();
++			}
++			if (targetClear)
++			{
++				targetClear = false;
++				for (int i = 0; i < device.renderTargetCount; i += 1)
++				{
++					if (device.renderTargetBindings[i].RenderTarget.texture == IntPtr.Zero)
++					{
++						return;
++					}
++				}
++				FNA3D.FNA3D_Clear(device.GLDevice, ClearOptions.Target, ref targetColor, 0.0f, 0);
++			}
++		}
++
++		private void Refresh()
++		{
++			stale = false;
++			if (device.renderTargetCount > 0)
++			{
++				device.BindTargetsAgain();
++			}
++		}
++
++		private void FlushScreenCopy()
++		{
++			IntPtr texture = screenCopy;
++			screenCopy = IntPtr.Zero;
++			CopyTarget(
++				texture,
++				IntPtr.Zero,
++				device.PresentationParameters.BackBufferWidth,
++				device.PresentationParameters.BackBufferHeight,
++				screenCopyView
++			);
++		}
++
++		private void FlushScreen(bool depthToo)
++		{
++			if (screenCopy != IntPtr.Zero)
++			{
++				FlushScreenCopy();
++			}
++			ClearOptions now = depthToo ? screenClear : (screenClear & ClearOptions.Target);
++			if (now == 0)
++			{
++				return;
++			}
++			screenClear &= ~now;
++			bool elsewhere = device.renderTargetCount > 0;
++			if (elsewhere)
++			{
++				device.BindScreen();
++			}
++			FNA3D.FNA3D_Clear(device.GLDevice, now, ref screenColor, screenDepth, screenStencil);
++			if (elsewhere)
++			{
++				device.BindTargetsAgain();
++			}
++		}
++
++		private void CopyTarget(IntPtr from, IntPtr to, int width, int height, bool opaque)
++		{
++			FNA3D.FNA3D_CopyTargetEXT(device.GLDevice, from, to, width, height, (byte) (opaque ? 1 : 0));
++		}
++
++		#endregion
++
++		#region Blending
++
++		// 0 * anything + under * this = under
++		private static bool KeepsUnderNothing(Blend destination)
++		{
++			return	destination == Blend.One ||
++				destination == Blend.InverseSourceAlpha ||
++				destination == Blend.InverseSourceColor;
++		}
++
++		// Where the alpha is 1, it stays so.
++		private static bool KeepsOpaque(ref FNA3D.FNA3D_BlendState b)
++		{
++			if ((b.colorWriteEnable & ColorWriteChannels.Alpha) == 0)
++			{
++				return true;
++			}
++			return	b.alphaBlendFunction == BlendFunction.Add && (
++					b.alphaDestinationBlend == Blend.One ||
++					(	b.alphaDestinationBlend == Blend.InverseSourceAlpha &&
++						b.alphaSourceBlend == Blend.One	)
++				);
++		}
++
++		/* Whether drawing an image that covers everything gives this image, or, when
++		 * opaque comes out true, this image with an alpha of 1.
++		 */
++		private static bool Replaces(
++			ref FNA3D.FNA3D_BlendState b,
++			bool imageOpaque,
++			bool solid,
++			ref Vector4 under,
++			out bool opaque
++		) {
++			opaque = false;
++			if (	b.colorBlendFunction != BlendFunction.Add ||
++				b.alphaBlendFunction != BlendFunction.Add ||
++				b.colorWriteEnable != ColorWriteChannels.All ||
++				b.multiSampleMask != -1	)
++			{
++				return false;
++			}
++			if (	b.colorSourceBlend == Blend.One &&
++				b.alphaSourceBlend == Blend.One &&
++				b.colorDestinationBlend == Blend.Zero &&
++				b.alphaDestinationBlend == Blend.Zero	)
++			{
++				return true;
++			}
++			if (	imageOpaque &&
++				(b.colorSourceBlend == Blend.One || b.colorSourceBlend == Blend.SourceAlpha) &&
++				(b.alphaSourceBlend == Blend.One || b.alphaSourceBlend == Blend.SourceAlpha) &&
++				(b.colorDestinationBlend == Blend.Zero || b.colorDestinationBlend == Blend.InverseSourceAlpha) &&
++				(b.alphaDestinationBlend == Blend.Zero || b.alphaDestinationBlend == Blend.InverseSourceAlpha)	)
++			{
++				return true;
++			}
++			if (	solid &&
++				under.X == 0.0f && under.Y == 0.0f && under.Z == 0.0f &&
++				(under.W == 0.0f || under.W == 1.0f) &&
++				b.colorSourceBlend == Blend.One &&
++				b.alphaSourceBlend == Blend.One &&
++				b.colorDestinationBlend == Blend.InverseSourceAlpha &&
++				b.alphaDestinationBlend == Blend.InverseSourceAlpha	)
++			{
++				opaque = under.W == 1.0f;
++				return true;
++			}
++			return false;
++		}
++
++		#endregion
++	}
++}
+diff --git a/src/Graphics/Texture.cs b/src/Graphics/Texture.cs
+index 5ddf15571612442c4135c4290f106055bae4cef2..91379e3034238df75f20314cac7111af34c40d79 100644
+--- a/src/Graphics/Texture.cs
++++ b/src/Graphics/Texture.cs
+@@ -64,6 +64,28 @@ namespace Microsoft.Xna.Framework.Graphics
+ 
+ 		internal IntPtr texture;
+ 
++		/* Horizon port: other targets may use the same texture, see TargetContents */
++		internal bool shared;
++
++		/* The picture in which it was last given to the graphics chip */
++		internal static int pictures;
++		internal int lastDrawn = pictures;
++
++		#endregion
++
++		#region Public Memory Functions
++
++		/* For how many pictures nothing was drawn with it */
++		public int GetUnusedPicturesEXT()
++		{
++			return pictures - lastDrawn;
++		}
++
++		/* Called with the size in bytes before a large image is made: the last moment to give memory back */
++		public static Action<long> BeforeLargeEXT;
++
++		internal const int Large = 1 << 20;
++
+ 		#endregion
+ 
+ 		#region Protected Dispose Method
+diff --git a/src/Graphics/Texture2D.cs b/src/Graphics/Texture2D.cs
+index 59becca8eaa9ac42f1cd66487ff5a01f6e35c0c6..11b304a6875393c941e1c5dbeba2b998d12f4886 100644
+--- a/src/Graphics/Texture2D.cs
++++ b/src/Graphics/Texture2D.cs
+@@ -113,6 +113,11 @@ namespace Microsoft.Xna.Framework.Graphics
+ 				Format = format;
+ 			}
+ 
++			if ((long) Width * Height * 4 >= Large)
++			{
++				BeforeLargeEXT?.Invoke((long) Width * Height * 4);
++			}
++
+ 			texture = FNA3D.FNA3D_CreateTexture2D(
+ 				GraphicsDevice.GLDevice,
+ 				Format,
+@@ -196,6 +201,10 @@ namespace Microsoft.Xna.Framework.Graphics
+ 			}
+ 
+ 			GCHandle handle = GCHandle.Alloc(data, GCHandleType.Pinned);
++			if (this is RenderTarget2D)
++			{
++				GraphicsDevice.Contents.BeforeData(this, true);
++			}
+ 			FNA3D.FNA3D_SetTextureData2D(
+ 				GraphicsDevice.GLDevice,
+ 				texture,
+@@ -237,6 +246,10 @@ namespace Microsoft.Xna.Framework.Graphics
+ 				h = Math.Max(Height >> level, 1);
+ 			}
+ 
++			if (this is RenderTarget2D)
++			{
++				GraphicsDevice.Contents.BeforeData(this, true);
++			}
+ 			FNA3D.FNA3D_SetTextureData2D(
+ 				GraphicsDevice.GLDevice,
+ 				texture,
+@@ -318,6 +331,10 @@ namespace Microsoft.Xna.Framework.Graphics
+ 			ValidateGetDataFormat(Format, elementSizeInBytes);
+ 
+ 			GCHandle handle = GCHandle.Alloc(data, GCHandleType.Pinned);
++			if (this is RenderTarget2D)
++			{
++				GraphicsDevice.Contents.BeforeData(this, false);
++			}
+ 			FNA3D.FNA3D_GetTextureData2D(
+ 				GraphicsDevice.GLDevice,
+ 				texture,
+@@ -347,6 +364,10 @@ namespace Microsoft.Xna.Framework.Graphics
+ 
+ 			int len = Width * Height * GetFormatSizeEXT(Format);
+ 			IntPtr data = FNAPlatform.Malloc(len);
++			if (this is RenderTarget2D)
++			{
++				GraphicsDevice.Contents.BeforeData(this, false);
++			}
+ 			FNA3D.FNA3D_GetTextureData2D(
+ 				GraphicsDevice.GLDevice,
+ 				texture,
+@@ -376,6 +397,10 @@ namespace Microsoft.Xna.Framework.Graphics
+ 		{
+ 			int len = Width * Height * GetFormatSizeEXT(Format);
+ 			IntPtr data = FNAPlatform.Malloc(len);
++			if (this is RenderTarget2D)
++			{
++				GraphicsDevice.Contents.BeforeData(this, false);
++			}
+ 			FNA3D.FNA3D_GetTextureData2D(
+ 				GraphicsDevice.GLDevice,
+ 				texture,
+diff --git a/src/Graphics/TextureCollection.cs b/src/Graphics/TextureCollection.cs
+index 82eb425c625a9d937d60631418b833225718f6e0..24bf8b3654a603de289e87b7b02801f2dc1e48d1 100644
+--- a/src/Graphics/TextureCollection.cs
++++ b/src/Graphics/TextureCollection.cs
+@@ -59,6 +59,14 @@ namespace Microsoft.Xna.Framework.Graphics
+ 
+ 		internal bool ignoreTargets;
+ 
++		internal int Count
++		{
++			get
++			{
++				return textures.Length;
++			}
++		}
++
+ 		#endregion
+ 
+ 		#region Private Variables
+diff --git a/src/Graphics/Vertices/VertexBuffer.cs b/src/Graphics/Vertices/VertexBuffer.cs
+index 40d89316a00fa976c15d895c584e4c123b5be5db..344ff93d65da08f812936b6cafc1d0ab16e9c69f 100644
+--- a/src/Graphics/Vertices/VertexBuffer.cs
++++ b/src/Graphics/Vertices/VertexBuffer.cs
+@@ -270,6 +270,23 @@ namespace Microsoft.Xna.Framework.Graphics
+ 
+ 		#region Public Extensions
+ 
++		/* Horizon port: images written down by SpriteBatch. */
++		internal void SetSpriteDataEXT(
++			int offsetInBytes,
++			IntPtr records,
++			int count,
++			SetDataOptions options
++		) {
++			FNA3D.FNA3D_SetSpriteDataEXT(
++				GraphicsDevice.GLDevice,
++				buffer,
++				offsetInBytes,
++				records,
++				count,
++				options
++			);
++		}
++
+ 		public void SetDataPointerEXT(
+ 			int offsetInBytes,
+ 			IntPtr data,
+diff --git a/src/GraphicsDeviceManager.cs b/src/GraphicsDeviceManager.cs
+index 7c8927ff731a7db3a74ab051016a45be3fe67e51..8adeeb1f5c6610f03379e8da04c693040851e6b4 100644
+--- a/src/GraphicsDeviceManager.cs
++++ b/src/GraphicsDeviceManager.cs
+@@ -39,7 +39,11 @@ namespace Microsoft.Xna.Framework
+ 		{
+ 			get
+ 			{
+-				return INTERNAL_isFullScreen;
++				/* On a console the game always fills the screen, whatever was asked.
++				 * Mods that draw in the size of the screen use at least 1920x1080 for
++				 * a window, three times the pixels of the screen of the console.
++				 */
++				return true;
+ 			}
+ 			set
+ 			{
+@@ -329,7 +333,7 @@ namespace Microsoft.Xna.Framework
+ 
+ 		public void ToggleFullScreen()
+ 		{
+-			IsFullScreen = !IsFullScreen;
++			IsFullScreen = !INTERNAL_isFullScreen;
+ 			ApplyChanges();
+ 		}
+ 
+@@ -469,7 +473,7 @@ namespace Microsoft.Xna.Framework
+ 			gdi.PresentationParameters.DepthStencilFormat =
+ 				PreferredDepthStencilFormat;
+ 			gdi.PresentationParameters.IsFullScreen =
+-				IsFullScreen;
++				INTERNAL_isFullScreen;
+ 			gdi.PresentationParameters.PresentationInterval =
+ 				SynchronizeWithVerticalRetrace ?
+ 					PresentInterval.One :
+diff --git a/src/Media/Xiph/Video.cs b/src/Media/Xiph/Video.cs
+index 49bf36bdc6f0ef125b30e6fe4775289a835a023c..8a21533cd0a32c2d0be11e5e4a3381fb972e2cd2 100644
+--- a/src/Media/Xiph/Video.cs
++++ b/src/Media/Xiph/Video.cs
+@@ -88,7 +88,13 @@ namespace Microsoft.Xna.Framework.Media
+ 			GraphicsDevice = device;
+ 
+ 			Theorafile.th_pixel_fmt fmt;
+-			Theorafile.tf_fopen(fileName, out theora);
++			if (Theorafile.tf_fopen(fileName, out theora) != 0)
++			{
++				// Nothing is open: closing it, or asking for its size, would read memory that was never set.
++				System.Runtime.InteropServices.Marshal.FreeHGlobal(theora);
++				theora = IntPtr.Zero;
++				throw new FileNotFoundException("This video cannot be opened", fileName);
++			}
+ 			Theorafile.tf_videoinfo(
+ 				theora,
+ 				out yWidth,
+diff --git a/src/Media/Xiph/VideoPlayer.cs b/src/Media/Xiph/VideoPlayer.cs
+index 3627f52d9b117eb51e94a7d5f138f7fe6a5ed637..1dd52a0f6ca03bc92856716d93842eefc22a246b 100644
+--- a/src/Media/Xiph/VideoPlayer.cs
++++ b/src/Media/Xiph/VideoPlayer.cs
+@@ -189,6 +189,7 @@ namespace Microsoft.Xna.Framework.Media
+ 			int oldTargetCount = currentDevice.GetRenderTargetsNoAllocEXT(null);
+ 			Array.Resize(ref oldTargets, oldTargetCount);
+ 			currentDevice.GetRenderTargetsNoAllocEXT(oldTargets);
++			currentDevice.Contents.BeforeUnknown((RenderTarget2D) videoTexture[0].RenderTarget);
+ 
+ 			unsafe
+ 			{
