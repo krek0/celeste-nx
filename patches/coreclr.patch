@@ -1,0 +1,3289 @@
+diff --git a/src/coreclr/dlls/mscoree/exports-libnx.cpp b/src/coreclr/dlls/mscoree/exports-libnx.cpp
+index b6e1ae8d88a59f05dbf46402ac76b0a2c21d8bf9..b7cfa2e6034a66accb8b4d5c5e21456320d212d8 100644
+--- a/src/coreclr/dlls/mscoree/exports-libnx.cpp
++++ b/src/coreclr/dlls/mscoree/exports-libnx.cpp
+@@ -116,7 +116,17 @@ extern "C" int coreclr_libnx_memory_patch(void* address, const void* data, void*
+     if (!VirtualQuery(address, &info, sizeof(info))) return 0;
+     if (info.Protect == PAGE_EXECUTE_READ)
+     {
+-        if (!LibnxIsOwnedCodeMemory(address, size)) return 0;
++        if (!LibnxIsOwnedCodeMemory(address, size))
++        {
++            // Precompiled methods live in a private file image owned by the PAL
++            // loader, which publishes the caches when the view is released.
++            void* view = PAL_LOADAcquireWritableView(address, size);
++            if (!view) return 0;
++            if (backup) memcpy(backup, address, size);
++            StorePatch(view, data, size);
++            PAL_LOADReleaseWritableView(view);
++            return 1;
++        }
+         auto allocator = ExecutableAllocator::Instance();
+         void* writable = allocator->MapRW(address, size, ExecutableAllocator::DoNotAddToCache);
+         if (!writable) return 0;
+diff --git a/src/coreclr/gc/gc.cpp b/src/coreclr/gc/gc.cpp
+index eda86d1a2f782b799616645fc03d4e5cf5396bce..1d26119a652b1041b6af8c6f0c897b618c862868 100644
+--- a/src/coreclr/gc/gc.cpp
++++ b/src/coreclr/gc/gc.cpp
+@@ -61,6 +61,9 @@ namespace WKS {
+ #include "gcimpl.h"
+ #include "gcpriv.h"
+ 
++// Optional line in the diagnostic file of the launcher.
++extern "C" void LibnxRuntimeDiagnostic(const char* text) __attribute__((weak));
++
+ #ifdef TARGET_AMD64
+ #define USE_VXSORT
+ #else
+@@ -24620,6 +24623,24 @@ void gc_heap::garbage_collect (int n)
+         STRESS_LOG1(LF_GCROOTS|LF_GC|LF_GCALLOC, LL_INFO10,
+                 "condemned generation num: %d\n", settings.condemned_generation);
+ 
++#if defined(MULTIPLE_HEAPS) && defined(USE_REGIONS)
++        // Why the whole heap is collected: a blocking one stops the game for more than a second.
++        if ((settings.condemned_generation == max_generation) && LibnxRuntimeDiagnostic)
++        {
++            char text[320];
++            int used = snprintf (text, sizeof (text), "FullGC %s reason=%d committed=%zuM limit=%zuM va=%u%% all=%x heaps(conditions,generations,free regions)",
++                (should_do_blocking_collection ? "blocking" : "background"), (int)settings.reason, current_total_committed >> 20, heap_hard_limit >> 20,
++                global_region_allocator.get_va_memory_load(), gc_data_global.gen_to_condemn_reasons.get_reasons1());
++            for (int i = 0; i < n_heaps && used > 0 && used < (int)sizeof (text); i++)
++            {
++                gen_to_condemn_tuning* reasons = &(g_heaps[i]->get_gc_data_per_heap()->gen_to_condemn_reasons);
++                used += snprintf (text + used, sizeof (text) - used, " %x,%x,%zu", reasons->get_reasons1(), reasons->get_reasons0(),
++                    g_heaps[i]->free_regions[basic_free_region].get_num_free_regions());
++            }
++            LibnxRuntimeDiagnostic (text);
++        }
++#endif //MULTIPLE_HEAPS && USE_REGIONS
++
+         record_gcs_during_no_gc();
+ 
+         if (settings.condemned_generation > 1)
+diff --git a/src/coreclr/gc/gcpriv.h b/src/coreclr/gc/gcpriv.h
+index feb182de6e1e17ca7e654d5f5a0ee849af1d5df9..667ba8f7976bc209f56e676fa0b4e86851f66c51 100644
+--- a/src/coreclr/gc/gcpriv.h
++++ b/src/coreclr/gc/gcpriv.h
+@@ -6438,8 +6438,10 @@ public:
+     void delete_region_impl (uint8_t* start);
+     uint32_t get_va_memory_load()
+     {
+-        return (uint32_t)(((global_region_left_used - global_region_start) + ((global_region_end - global_region_right_used)))* 100.0
+-                          / (global_region_end - global_region_start));
++        // Celeste NX: .NET counts everything below the highest region ever used, also what was given back since. After one large map
++        // the range looked 97% full with half of it free, and a small collection became a full one that stops the game for 0.5 s.
++        size_t total_units = (size_t)(global_region_end - global_region_start) / region_alignment;
++        return (uint32_t)((total_units - total_free_units) * 100.0 / total_units);
+     }
+     // Returns the amount of free space + end of unused region space
+     size_t get_free() { return (total_free_units * region_alignment) ; }
+diff --git a/src/coreclr/gc/libnx/gcenv.libnx.cpp b/src/coreclr/gc/libnx/gcenv.libnx.cpp
+index fc60fbcef12509d8213119e82a51bf2d308aaf21..65b4b124276399d715efe74985aa193e0097e18e 100644
+--- a/src/coreclr/gc/libnx/gcenv.libnx.cpp
++++ b/src/coreclr/gc/libnx/gcenv.libnx.cpp
+@@ -142,7 +142,13 @@ bool GCToOSInterface::SetThreadAffinity(uint16_t core)
+ {
+     return core < 64 && s_affinity.Contains(core) && R_SUCCEEDED(svcSetThreadCoreMask(CUR_THREAD_HANDLE, core, uint64_t(1) << core));
+ }
+-bool GCToOSInterface::BoostThreadPriority() { return false; }
++bool GCToOSInterface::BoostThreadPriority()
++{
++    // The server GC threads wait for each other many times in each collection. At the default priority
++    // Horizon shares their cores with other threads, such as background compilation, 10 ms at a time,
++    // and the whole game waits for the last one. Same priority as the main thread, which is stopped.
++    return R_SUCCEEDED(svcSetThreadPriority(CUR_THREAD_HANDLE, 0x2c));
++}
+ const AffinitySet* GCToOSInterface::SetGCThreadsAffinitySet(uintptr_t mask, const AffinitySet* config)
+ {
+     // Recompute from the kernel's allowed set. Reapplying a configuration must
+diff --git a/src/coreclr/jit/CMakeLists.txt b/src/coreclr/jit/CMakeLists.txt
+index f390f36b2134ed3d9f0efd82371ffa53a60f9713..38cdd488421dd56189ce92832d794b965fce53f3 100644
+--- a/src/coreclr/jit/CMakeLists.txt
++++ b/src/coreclr/jit/CMakeLists.txt
+@@ -651,6 +651,9 @@ add_pgo(clrjit)
+ 
+ if (CLR_CMAKE_TARGET_ARCH_ARM64 OR CLR_CMAKE_TARGET_ARCH_AMD64)
+   create_standalone_jit(TARGET clrjit_universal_arm64_${ARCH_HOST_NAME} OS universal ARCH arm64)
++  if (LIBNX_AOT_POLLS)
++    target_compile_definitions(clrjit_universal_arm64_${ARCH_HOST_NAME} PRIVATE LIBNX_AOT_POLLS)
++  endif()
+   create_standalone_jit(TARGET clrjit_unix_x64_${ARCH_HOST_NAME} OS unix_anyos ARCH x64)
+   create_standalone_jit(TARGET clrjit_win_x64_${ARCH_HOST_NAME} OS win ARCH x64)
+   if (CLR_CMAKE_BUILD_COMMUNITY_ALTJITS EQUAL 1)
+diff --git a/src/coreclr/jit/compiler.h b/src/coreclr/jit/compiler.h
+index 90a74bd016dbe2f1fd8ea3d78bf269ad2e5ac5e5..c18b88852b95e144477efffdf0b82b2d21b47132 100644
+--- a/src/coreclr/jit/compiler.h
++++ b/src/coreclr/jit/compiler.h
+@@ -6079,6 +6079,10 @@ public:
+     FlowEdge* fgAddRefPred(BasicBlock* block, BasicBlock* blockPred, FlowEdge* oldEdge = nullptr);
+ 
+ private:
++    // While every edge of a block goes to another one: the last edge that this one got. The next one goes after it.
++    BasicBlock* fgPredHintBlock = nullptr;
++    FlowEdge*   fgPredHint      = nullptr;
++
+     FlowEdge** fgGetPredInsertPoint(BasicBlock* blockPred, BasicBlock* newTarget);
+ 
+ public:
+diff --git a/src/coreclr/jit/fgflow.cpp b/src/coreclr/jit/fgflow.cpp
+index c22bde11ea5955ebb26c8c994cadf789f98b5a3c..37cd1f4cfcbdade69807511bebe24f7f072ad948 100644
+--- a/src/coreclr/jit/fgflow.cpp
++++ b/src/coreclr/jit/fgflow.cpp
+@@ -356,6 +356,12 @@ FlowEdge** Compiler::fgGetPredInsertPoint(BasicBlock* blockPred, BasicBlock* new
+ 
+     FlowEdge** listp = &newTarget->bbPreds;
+ 
++    if ((newTarget == fgPredHintBlock) && (fgPredHint != nullptr) &&
++        (fgPredHint->getSourceBlock()->bbID < blockPred->bbID))
++    {
++        listp = fgPredHint->getNextPredEdgeRef();
++    }
++
+     // Search pred list for insertion point
+     //
+     while ((*listp != nullptr) && ((*listp)->getSourceBlock()->bbID < blockPred->bbID))
+@@ -401,6 +407,11 @@ void Compiler::fgRedirectEdge(FlowEdge*& edge, BasicBlock* newTarget)
+ 
+     newTarget->bbRefs += dupCount;
+ 
++    if (newTarget == fgPredHintBlock)
++    {
++        fgPredHint = edge;
++    }
++
+     // Pred list of target should still be ordered
+     assert(newTarget->checkPredListOrder());
+ }
+diff --git a/src/coreclr/jit/fgopt.cpp b/src/coreclr/jit/fgopt.cpp
+index 9120da5926735e11f3e1ccc518f754fbb55e9975..277198481d4420c9787a73fda847ac4ce4b337a6 100644
+--- a/src/coreclr/jit/fgopt.cpp
++++ b/src/coreclr/jit/fgopt.cpp
+@@ -900,11 +900,16 @@ void Compiler::fgCompactBlock(BasicBlock* block)
+         JITDUMP("Second block has %u other incoming edges\n", target->countOfInEdges());
+         assert(block->isEmpty());
+ 
+-        // Retarget all the other edges incident on target
++        // Retarget all the other edges incident on target.
++        // Both lists have the same order: looking for each place from the beginning took seconds
++        // for a method of the game with a branch per kind of entity, once it is changed by a mod.
++        fgPredHintBlock = block;
++        fgPredHint      = nullptr;
+         for (BasicBlock* const predBlock : target->PredBlocksEditing())
+         {
+             fgReplaceJumpTarget(predBlock, target, block);
+         }
++        fgPredHintBlock = nullptr;
+     }
+ 
+     assert(target->countOfInEdges() == 0);
+diff --git a/src/coreclr/jit/flowgraph.cpp b/src/coreclr/jit/flowgraph.cpp
+index b73654fc798034f18ab06b9bbf3c075c023f3f23..5868b8ef341776ad94b48186e791f5b3bf0568ad 100644
+--- a/src/coreclr/jit/flowgraph.cpp
++++ b/src/coreclr/jit/flowgraph.cpp
+@@ -77,7 +77,7 @@ PhaseStatus Compiler::fgInsertGCPolls()
+ {
+     PhaseStatus result = PhaseStatus::MODIFIED_NOTHING;
+ 
+-#ifdef TARGET_LIBNX
++#if defined(TARGET_LIBNX) || defined(LIBNX_AOT_POLLS)
+     // Horizon cannot deliver an asynchronous activation callback to another
+     // thread. Use the ordinary GC poll helper and GC-info machinery instead.
+     // An entry poll covers interprocedural cycles (including fast tail calls);
+@@ -90,7 +90,21 @@ PhaseStatus Compiler::fgInsertGCPolls()
+     bool isPollHelper = info.compCompHnd->isIntrinsic(info.compMethodHnd) &&
+                         lookupNamedIntrinsic(info.compMethodHnd) == NI_System_Threading_Thread_PollGC;
+     bool needsEntryPoll = false;
+-    if (!opts.jitFlags->IsSet(JitFlags::JIT_FLAG_AOT) && !isPollHelper)
++#ifdef LIBNX_AOT_POLLS
++    // Ahead-of-time compiler for Horizon. The intrinsic flag is only set by the
++    // runtime, and the worker's P/Invoke can be an ordinary call here.
++    const char* pollClass  = nullptr;
++    const char* pollMethod = info.compCompHnd->getMethodNameFromMetadata(info.compMethodHnd, &pollClass, nullptr, nullptr, 0);
++    if (pollMethod != nullptr && pollClass != nullptr && strcmp(pollClass, "Thread") == 0 &&
++        (strstr(pollMethod, "PollGC") != nullptr || strcmp(pollMethod, "CatchAtSafePoint") == 0))
++    {
++        isPollHelper = true;
++    }
++    const bool addPolls = true;
++#else
++    const bool addPolls = !opts.jitFlags->IsSet(JitFlags::JIT_FLAG_AOT);
++#endif
++    if (addPolls && !isPollHelper)
+     {
+         for (BasicBlock* block : Blocks())
+         {
+@@ -168,7 +182,7 @@ PhaseStatus Compiler::fgInsertGCPolls()
+         // If we're doing GCPOLL_CALL, just insert a GT_CALL node before the last node in the block.
+ 
+         GCPollType pollType = GCPOLL_INLINE;
+-#ifdef TARGET_LIBNX
++#if defined(TARGET_LIBNX) || defined(LIBNX_AOT_POLLS)
+         // EH continuation/return blocks can also be on a backward edge. Keep
+         // their special transfer intact by placing a call at block entry.
+         if (!block->KindIs(BBJ_RETURN, BBJ_ALWAYS, BBJ_COND, BBJ_SWITCH, BBJ_THROW, BBJ_CALLFINALLY))
+diff --git a/src/coreclr/minipal/libnx/doublemapping.cpp b/src/coreclr/minipal/libnx/doublemapping.cpp
+index b2f3eaac2d31581e723c528df7952ffd036492f5..278be4756cb4e52588b2d8c4f3d8621defe2b2b8 100644
+--- a/src/coreclr/minipal/libnx/doublemapping.cpp
++++ b/src/coreclr/minipal/libnx/doublemapping.cpp
+@@ -19,6 +19,8 @@ extern "C" void LibnxRuntimeDiagnostic(const char*) __attribute__((weak));
+ namespace {
+ constexpr size_t Page = 4096;
+ constexpr size_t Capacity = size_t(512) << 20;
++// See PageAlignment in pal/src/map/libnx/mapping.cpp: aligned code gets larger pages.
++constexpr size_t SmallAlignment = 0x10000, LargeAlignment = 0x200000;
+ void DiagnoseMemoryBlocks() {
+     if (!LibnxRuntimeDiagnostic) return;
+     // Kernel process-used bytes include the preallocated newlib heap. Report
+@@ -65,20 +67,25 @@ struct Chunk {
+     Handle handle;
+     bool executable;
+ };
+-struct View { View* next; uintptr_t address, primary; size_t size; };
++struct Region;
++struct View { View* next; Region* region; uintptr_t address, primary; size_t size; };
++// Every method compiled looks up its region and its chunks several times, and there are thousands of them:
++// both are also found directly from the page.
+ struct Region {
+     Region* next;
+     uintptr_t base;
+-    size_t size, offset;
++    size_t size, offset, views;
+     void* backing;
+     Chunk* chunks;
+-    View* views;
++    Chunk** chunkAt;
+ };
+ struct Mapper {
+     Mapper* next;
+     uintptr_t primary, writable;
+     VirtmemReservation *primaryReservation, *writableReservation;
+     Region* regions;
++    Region** regionAt;
++    View* views; // In the order of their addresses. Only a few exist at a time.
+     bool closing;
+ };
+ Mutex mutex;
+@@ -93,18 +100,17 @@ Mapper* FindMapper(void* handle) {
+ }
+ Region* FindRegion(uintptr_t address, size_t size, Mapper** mapper = nullptr) {
+     if (!Range(address, size)) return nullptr;
+-    for (Mapper* m = mappers; m; m = m->next)
+-        for (Region* r = m->regions; r; r = r->next)
+-            if (address >= r->base && address - r->base < r->size && size <= r->size - (address - r->base)) {
+-                if (mapper) *mapper = m;
+-                return r;
+-            }
++    for (Mapper* m = mappers; m; m = m->next) {
++        if (address < m->primary || address - m->primary >= Capacity) continue;
++        Region* r = m->regionAt[(address - m->primary) / Page];
++        if (!r || size > r->size - (address - r->base)) return nullptr;
++        if (mapper) *mapper = m;
++        return r;
++    }
+     return nullptr;
+ }
+ Chunk* FindChunk(Region* r, uintptr_t address) {
+-    for (Chunk* c = r->chunks; c; c = c->next)
+-        if (address >= c->primary && address - c->primary < c->size) return c;
+-    return nullptr;
++    return r->chunkAt[(address - r->base) / Page];
+ }
+ void Require(Result rc) {
+     // Failed cleanup must never free a heap source which is still kernel-locked
+@@ -143,6 +149,7 @@ void MaybeDestroyMapper(Mapper* m) {
+     virtmemRemoveReservation(m->primaryReservation);
+     virtmemRemoveReservation(m->writableReservation);
+     virtmemUnlock();
++    free(m->regionAt);
+     free(m);
+ }
+ }
+@@ -153,10 +160,12 @@ bool VMToOSInterface::CreateDoubleMemoryMapper(void** handle, size_t* maximum) {
+         !envIsSyscallHinted(0x77) || !envIsSyscallHinted(0x78)) return false;
+     Mapper* m = static_cast<Mapper*>(calloc(1, sizeof(Mapper)));
+     if (!m) return false;
++    m->regionAt = static_cast<Region**>(calloc(Capacity / Page, sizeof(Region*)));
++    if (!m->regionAt) { free(m); return false; }
+     // Virtual arenas only: physical backing is allocated on commitment. libnx
+     // reservations prevent its other users from taking either arena's holes.
+     virtmemLock();
+-    m->primary = reinterpret_cast<uintptr_t>(virtmemFindCodeMemory(Capacity, Page));
++    m->primary = (reinterpret_cast<uintptr_t>(virtmemFindCodeMemory(Capacity + LargeAlignment, Page)) + LargeAlignment - 1) & ~(LargeAlignment - 1);
+     if (m->primary) m->primaryReservation = virtmemAddReservation(reinterpret_cast<void*>(m->primary), Capacity);
+     if (m->primaryReservation) {
+         m->writable = reinterpret_cast<uintptr_t>(virtmemFindCodeMemory(Capacity, Page));
+@@ -164,7 +173,7 @@ bool VMToOSInterface::CreateDoubleMemoryMapper(void** handle, size_t* maximum) {
+     }
+     if (!m->writableReservation && m->primaryReservation) virtmemRemoveReservation(m->primaryReservation);
+     virtmemUnlock();
+-    if (!m->writableReservation) { free(m); return false; }
++    if (!m->writableReservation) { free(m->regionAt); free(m); return false; }
+     Lock lock;
+     m->next = mappers; mappers = m;
+     *handle = m; *maximum = Capacity;
+@@ -188,13 +197,14 @@ void* VMToOSInterface::ReserveDoubleMappedMemory(void* handle, size_t offset, si
+         if (Overlaps(offset, size, r->offset, r->size)) return nullptr;
+     uintptr_t start = reinterpret_cast<uintptr_t>(lower), end = reinterpret_cast<uintptr_t>(upper);
+     bool fixed = start && start == end;
++    const size_t alignment = size >= SmallAlignment ? SmallAlignment : Page;
+     if (fixed) {
+         if (!Range(start, size) || start < m->primary || start - m->primary > Capacity - size) return nullptr;
+     } else {
+         if (!start || start < m->primary) start = m->primary;
+         if (!end || end > m->primary + Capacity) end = m->primary + Capacity;
+-        if (start > UINTPTR_MAX - (Page - 1)) return nullptr;
+-        start = (start + Page - 1) & ~(uintptr_t)(Page - 1);
++        if (start > UINTPTR_MAX - (alignment - 1)) return nullptr;
++        start = (start + alignment - 1) & ~(uintptr_t)(alignment - 1);
+         if (start >= end || size > end - start) return nullptr;
+     }
+     // Sorted primary allocations allow a deterministic first-fit scan within
+@@ -202,12 +212,15 @@ void* VMToOSInterface::ReserveDoubleMappedMemory(void* handle, size_t offset, si
+     for (Region* r = m->regions; r; r = r->next) {
+         if (!Overlaps(start, size, r->base, r->size)) continue;
+         if (fixed) return nullptr;
+-        start = r->base + r->size;
++        start = (r->base + r->size + alignment - 1) & ~(uintptr_t)(alignment - 1);
+         if (start >= end || size > end - start) return nullptr;
+     }
+     Region* r = static_cast<Region*>(calloc(1, sizeof(Region)));
+     if (!r) return nullptr;
++    r->chunkAt = static_cast<Chunk**>(calloc(size / Page, sizeof(Chunk*)));
++    if (!r->chunkAt) { free(r); return nullptr; }
+     r->base = start; r->size = size; r->offset = offset;
++    for (size_t i = 0; i < size / Page; i++) m->regionAt[(start - m->primary) / Page + i] = r;
+     Region** link = &m->regions;
+     while (*link && (*link)->base < start) link = &(*link)->next;
+     r->next = *link; *link = r;
+@@ -218,14 +231,16 @@ void* VMToOSInterface::CommitDoubleMappedMemory(void* address, size_t size, bool
+     uintptr_t start = reinterpret_cast<uintptr_t>(address);
+     Mapper* m = nullptr; Region* r = FindRegion(start, size, &m);
+     if (!r) return nullptr;
+-    for (Chunk* c = r->chunks; c; c = c->next)
+-        if (Overlaps(start, size, c->primary, c->size) && c->executable != executable) return nullptr;
++    for (uintptr_t current = start; current < start + size; current += Page)
++        if (Chunk* c = FindChunk(r, current)) if (c->executable != executable) return nullptr;
+     // Map one initially inaccessible alias per reservation. Horizon disables
+     // merging at every MapProcessCodeMemory boundary: mapping each tiny JIT
+     // commit separately exhausts shared kernel descriptors even with contiguous
+     // native backing. Protection changes can merge adjacent committed pages.
+     if (!r->backing) {
+-        void* backing = aligned_alloc(Page, r->size);
++        size_t alignment = r->size >= LargeAlignment && !(r->base & (LargeAlignment - 1)) ? LargeAlignment :
++            r->size >= SmallAlignment && !(r->base & (SmallAlignment - 1)) ? SmallAlignment : Page;
++        void* backing = aligned_alloc(alignment, r->size);
+         if (!backing) return nullptr;
+         memset(backing, 0, r->size);
+         armDCacheFlush(backing, r->size);
+@@ -239,9 +254,8 @@ void* VMToOSInterface::CommitDoubleMappedMemory(void* address, size_t size, bool
+     for (uintptr_t current = start; current < end;) {
+         Chunk* c = FindChunk(r, current);
+         if (c) { current = c->primary + c->size; continue; }
+-        uintptr_t next = end;
+-        for (Chunk* existing = r->chunks; existing; existing = existing->next)
+-            if (existing->primary > current && existing->primary < next) next = existing->primary;
++        uintptr_t next = current + Page;
++        while (next < end && !FindChunk(r, next)) next += Page;
+         c = CreateChunk(r, current, next - current, executable);
+         if (!c) {
+             while (pending) { Chunk* old = pending; pending = pending->next; RollbackChunk(old); }
+@@ -249,7 +263,8 @@ void* VMToOSInterface::CommitDoubleMappedMemory(void* address, size_t size, bool
+         }
+         c->next = pending; pending = c; current = next;
+     }
+-    while (pending) { Chunk* c = pending; pending = pending->next; c->next = r->chunks; r->chunks = c; }
++    while (pending) { Chunk* c = pending; pending = pending->next; c->next = r->chunks; r->chunks = c;
++        for (size_t i = 0; i < c->size / Page; i++) r->chunkAt[(c->primary - r->base) / Page + i] = c; }
+     return address;
+ }
+ void* VMToOSInterface::GetRWMapping(void* handle, void* address, size_t offset, size_t size) {
+@@ -267,9 +282,8 @@ void* VMToOSInterface::GetRWMapping(void* handle, void* address, size_t offset,
+             size_t regions=0, chunks=0, views=0, reserved=0, committed=0;
+             for (Mapper* mapper=mappers;mapper;mapper=mapper->next)
+                 for (Region* region=mapper->regions;region;region=region->next) {
+-                    ++regions;reserved+=region->size;
++                    ++regions;reserved+=region->size;views+=region->views;
+                     for (Chunk* chunk=region->chunks;chunk;chunk=chunk->next) {++chunks;committed+=chunk->size;}
+-                    for (View* view=region->views;view;view=view->next) ++views;
+                 }
+             snprintf(message, sizeof(message), "DoubleMapRW resources used=%llu total=%llu results=%x/%x memory=%llu/%llu regions=%zu chunks=%zu views=%zu reserved=%zu committed=%zu",
+                 (unsigned long long)resourceUsed,(unsigned long long)resourceTotal,ru,rt,
+@@ -296,19 +310,11 @@ void* VMToOSInterface::GetRWMapping(void* handle, void* address, size_t offset,
+     // must therefore own a disjoint virtual view, including requests for the
+     // same or overlapping RX bytes (as with separate Unix mmap calls).
+     uintptr_t writable = m->writable;
+-    bool moved;
+-    do {
+-        moved = false;
+-        for (Region* existing = m->regions; existing; existing = existing->next)
+-            for (View* live = existing->views; live; live = live->next)
+-                if (Overlaps(writable, size, live->address, live->size)) {
+-                    writable = live->address + live->size;
+-                    moved = true;
+-                }
+-        if (writable - m->writable > Capacity || size > Capacity - (writable - m->writable)) {
+-            free(view); return fail("view-arena", writable, 0);
+-        }
+-    } while (moved);
++    View** link = &m->views;
++    for (; *link && (*link)->address - writable < size; link = &(*link)->next) writable = (*link)->address + (*link)->size;
++    if (writable - m->writable > Capacity || size > Capacity - (writable - m->writable)) {
++        free(view); return fail("view-arena", writable, 0);
++    }
+     uintptr_t current = start;
+     for (; current < start + size;) {
+         Chunk* c = FindChunk(r, current);
+@@ -327,10 +333,13 @@ void* VMToOSInterface::GetRWMapping(void* handle, void* address, size_t offset,
+         }
+         current += bytes;
+     }
+-    for (Chunk* c = r->chunks; c; c = c->next)
+-        if (Overlaps(start, size, c->primary, c->size)) ++c->references;
+-    view->address = writable; view->primary = start; view->size = size;
+-    view->next = r->views; r->views = view;
++    for (current = start; current < start + size;) {
++        Chunk* c = FindChunk(r, current);
++        ++c->references;
++        current = c->primary + c->size;
++    }
++    view->region = r; view->address = writable; view->primary = start; view->size = size;
++    view->next = *link; *link = view; ++r->views;
+     return reinterpret_cast<void*>(view->address);
+ }
+ bool VMToOSInterface::ReleaseRWMapping(void* address, size_t size) {
+@@ -338,26 +347,25 @@ bool VMToOSInterface::ReleaseRWMapping(void* address, size_t size) {
+     uintptr_t start = reinterpret_cast<uintptr_t>(address);
+     if (!Range(start, size)) return false;
+     for (Mapper* m = mappers; m; m = m->next) {
+-        for (Region* r = m->regions; r; r = r->next) {
+-            View** link = &r->views;
+-            while (*link && ((*link)->address != start || (*link)->size != size)) link = &(*link)->next;
+-            if (!*link) continue;
+-            View* view = *link;
+-            // Publish only this alias, then retire precisely the segments that
+-            // were mapped for it. Other views remain independently writable.
+-            armDCacheFlush(reinterpret_cast<void*>(start), size);
+-            armICacheInvalidate(reinterpret_cast<void*>(view->primary), size);
+-            for (uintptr_t current = view->primary; current < view->primary + size;) {
+-                Chunk* c = FindChunk(r, current);
+-                size_t bytes = c->primary + c->size - current;
+-                if (bytes > view->primary + size - current) bytes = view->primary + size - current;
+-                Require(svcUnmapProcessMemory(reinterpret_cast<void*>(start + current - view->primary), c->handle, current, bytes));
+-                --c->references;
+-                current += bytes;
+-            }
+-            *link = view->next; free(view);
+-            return true;
++        View** link = &m->views;
++        while (*link && ((*link)->address != start || (*link)->size != size)) link = &(*link)->next;
++        if (!*link) continue;
++        View* view = *link;
++        Region* r = view->region;
++        // Publish only this alias, then retire precisely the segments that
++        // were mapped for it. Other views remain independently writable.
++        armDCacheFlush(reinterpret_cast<void*>(start), size);
++        armICacheInvalidate(reinterpret_cast<void*>(view->primary), size);
++        for (uintptr_t current = view->primary; current < view->primary + size;) {
++            Chunk* c = FindChunk(r, current);
++            size_t bytes = c->primary + c->size - current;
++            if (bytes > view->primary + size - current) bytes = view->primary + size - current;
++            Require(svcUnmapProcessMemory(reinterpret_cast<void*>(start + current - view->primary), c->handle, current, bytes));
++            --c->references;
++            current += bytes;
+         }
++        *link = view->next; --r->views; free(view);
++        return true;
+     }
+     return false;
+ }
+@@ -373,7 +381,8 @@ bool VMToOSInterface::ReleaseDoubleMappedMemory(void* handle, void* address, siz
+         Require(svcUnmapProcessCodeMemory(envGetOwnProcessHandle(), r->base,
+             reinterpret_cast<uintptr_t>(r->backing), r->size));
+     while (r->chunks) { Chunk* c = r->chunks; r->chunks = c->next; if (c->references) abort(); free(c); }
+-    *link = r->next; free(r->backing); free(r);
++    for (size_t i = 0; i < size / Page; i++) m->regionAt[(r->base - m->primary) / Page + i] = nullptr;
++    *link = r->next; free(r->backing); free(r->chunkAt); free(r);
+     MaybeDestroyMapper(m);
+     return true;
+ }
+@@ -402,14 +411,14 @@ extern "C" bool LibnxFlushCodeMemory(const void* address, size_t size) {
+     if (start + size > UINTPTR_MAX - (Page - 1)) return false;
+     size_t bytes = ((start + size + Page - 1) & ~(uintptr_t)(Page - 1)) - page;
+     Lock lock;
+-    Region* r = FindRegion(page, bytes);
++    Mapper* m = nullptr; Region* r = FindRegion(page, bytes, &m);
+     if (!r) return false;
+     for (uintptr_t current = page; current < page + bytes;) {
+         Chunk* c = FindChunk(r, current);
+         if (!c || !c->executable) return false;
+         current = c->primary + c->size;
+     }
+-    for (View* view = r->views; view; view = view->next) {
++    for (View* view = m->views; view; view = view->next) {
+         if (!Overlaps(page, bytes, view->primary, view->size)) continue;
+         uintptr_t first = page > view->primary ? page : view->primary;
+         uintptr_t last = page + bytes < view->primary + view->size ? page + bytes : view->primary + view->size;
+diff --git a/src/coreclr/pal/src/map/libnx/mapping.cpp b/src/coreclr/pal/src/map/libnx/mapping.cpp
+index 3b64379e66fd392695160b21b22ad85380c43909..ba34625ce9eeb9834088977346fae827b6cdb0c6 100644
+--- a/src/coreclr/pal/src/map/libnx/mapping.cpp
++++ b/src/coreclr/pal/src/map/libnx/mapping.cpp
+@@ -15,7 +15,11 @@ extern "C" {
+ }
+ namespace {
+ constexpr size_t Page = 4096;
+-struct Backing { void* memory; size_t livePages; };
++// Horizon maps the largest pages which both the virtual and the physical address allow, and the
++// heap behind a mapping is made of naturally aligned blocks. Giving both the same position within
++// a large page saves most of the address translations of a program with this much code.
++size_t PageAlignment(size_t size) { return size >= 0x200000 ? 0x200000 : size >= 0x10000 ? 0x10000 : Page; }
++struct Backing { void* allocation; char* memory; size_t livePages; };
+ struct Entry { Backing* backing; size_t offset; int protection; bool reserved, writableAllowed, dataState, executableAllowed; size_t writers; };
+ struct Region { Region* next; uintptr_t base; size_t pages; Entry* entries; VirtmemReservation* reservation; };
+ struct ViewSegment { ViewSegment* next; size_t offset, bytes; };
+@@ -59,7 +63,8 @@ Region* Reserve(size_t size) {
+     r->entries = static_cast<Entry*>(calloc(r->pages, sizeof(Entry)));
+     if (!r->entries) { free(r); return nullptr; }
+     virtmemLock();
+-    r->base = reinterpret_cast<uintptr_t>(virtmemFindCodeMemory(size, Page));
++    size_t alignment = PageAlignment(size);
++    r->base = (reinterpret_cast<uintptr_t>(virtmemFindCodeMemory(size + alignment - Page, Page)) + alignment - 1) & ~(alignment - 1);
+     if (r->base) r->reservation = virtmemAddReservation(reinterpret_cast<void*>(r->base), size);
+     virtmemUnlock();
+     if (!r->reservation) { free(r->entries); free(r); return nullptr; }
+@@ -103,8 +108,12 @@ void* NativeMap(void* address, size_t size, int protection, int flags, int fd, o
+     }
+     if (anonymous && protection == MapNone) return reinterpret_cast<void*>(base);
+     Backing* backing = static_cast<Backing*>(calloc(1, sizeof(Backing)));
+-    if (backing) backing->memory = aligned_alloc(Page, bytes);
+-    if (!backing || !backing->memory) {
++    if (backing) {
++        size_t alignment = PageAlignment(bytes), position = base & (alignment - 1);
++        backing->allocation = aligned_alloc(alignment, position + bytes);
++        backing->memory = static_cast<char*>(backing->allocation) + position;
++    }
++    if (!backing || !backing->allocation) {
+         free(backing); if (isNew) RemoveNew(r); return Fail(ENOMEM);
+     }
+     memset(backing->memory, 0, bytes);
+@@ -119,7 +128,7 @@ void* NativeMap(void* address, size_t size, int protection, int flags, int fd, o
+             // require a SIGBUS-style pager fault and are rejected instead.
+             if (available <= bytes - Page) error = EINVAL;
+             for (size_t done = 0; !error && done < available;) {
+-                ssize_t n = pread(fd, static_cast<char*>(backing->memory) + done, available - done, offset + done);
++                ssize_t n = pread(fd, backing->memory + done, available - done, offset + done);
+                 if (n < 0 && errno == EINTR) continue;
+                 if (n <= 0) error = n < 0 ? errno : EIO;
+                 else done += n;
+@@ -139,7 +148,7 @@ void* NativeMap(void* address, size_t size, int protection, int flags, int fd, o
+         }
+     }
+     if (error) {
+-        free(backing->memory); free(backing); if (isNew) RemoveNew(r); return Fail(error);
++        free(backing->allocation); free(backing); if (isNew) RemoveNew(r); return Fail(error);
+     }
+     backing->livePages = bytes / Page;
+     for (size_t i = 0; i < bytes / Page; ++i) r->entries[first + i] = {backing, i * Page, protection, true, anonymous || (flags & MapPrivate) != 0, permission == Perm_Rw, (protection & MapExecute) != 0, 0};
+@@ -167,7 +176,7 @@ static int UnmapLocked(void* address, size_t size) {
+         if (R_FAILED(rc)) { errno = EIO; return -1; }
+         backing->livePages -= count;
+         for (size_t n = 0; n < count; ++n) r->entries[i + n] = {};
+-        if (!backing->livePages) { free(backing->memory); free(backing); }
++        if (!backing->livePages) { free(backing->allocation); free(backing); }
+         i += count;
+     }
+     RemoveEmpty(r); return 0;
+diff --git a/src/coreclr/pal/src/thread/process.cpp b/src/coreclr/pal/src/thread/process.cpp
+index c9dc5151465546f4c25128b01bb4a6809047f110..37a9d555cf19a5b2ce3e1e5c887fb4ea4cc0a7d4 100644
+--- a/src/coreclr/pal/src/thread/process.cpp
++++ b/src/coreclr/pal/src/thread/process.cpp
+@@ -59,6 +59,9 @@ SET_DEFAULT_DEBUG_CHANNEL(PROCESS); // some headers have code with asserts, so d
+ #include <stdint.h>
+ #include <limits.h>
+ #include <vector>
++#ifndef TARGET_LIBNX
++#include <sys/mman.h>
++#endif
+ #ifdef TARGET_LIBNX
+ #include <libs/Common/libnx_threads.h>
+ extern "C" {
+diff --git a/src/coreclr/pal/tests/libnx/host/build.py b/src/coreclr/pal/tests/libnx/host/build.py
+index ac786be1bd7ffcfec051b26807f169f9e05f25de..78b8ba0a38c258ac4dba33b8775fba930e7e4cca 100644
+--- a/src/coreclr/pal/tests/libnx/host/build.py
++++ b/src/coreclr/pal/tests/libnx/host/build.py
+@@ -41,6 +41,7 @@ parser.add_argument('--output', type=Path, help='Keep a probe variant in a separ
+ parser.add_argument('--jit-trace', action='store_true')
+ parser.add_argument('--watchdog-seconds', type=int, help='Override integration watchdog; 0 disables it for interactive applications')
+ parser.add_argument('--application-entry', help='Deploy and execute an existing IL-only entry DLL directly instead of compiling a probe')
++parser.add_argument('--native-only', action='store_true', help='Stop once the executable is linked: the managed files are assembled elsewhere')
+ parser.add_argument('--managed-source', type=Path, help='Original integration probe source to compile in place of the built-in probe')
+ parser.add_argument('--managed-reference', type=Path, action='append', default=[], help='Additional IL-only reference to deploy')
+ parser.add_argument('--native-object', type=Path, action='append', default=[], help='Additional reviewed native integration object')
+@@ -64,7 +65,7 @@ if args.application_entry:
+         parser.error('application-entry must be a plain non-reserved DLL basename')
+     if args.managed_source or args.probe != 'bcl':
+         parser.error('application-entry requires --probe bcl and no managed-source')
+-    if not any(p.name == args.application_entry and p.is_file() for p in args.managed_reference):
++    if not args.native_only and not any(p.name == args.application_entry and p.is_file() for p in args.managed_reference):
+         parser.error('application-entry must be supplied as a managed-reference')
+ for path in (args.managed_directory, args.log_prefix):
+     if not path.startswith('/switch/') or any(c in path for c in '\n\r"\\:') or '..' in Path(path).parts:
+@@ -162,6 +163,9 @@ print(target.with_suffix('.nro'))
+ corelib = args.corelib or repo / 'artifacts/bin/coreclr/libnx.arm64.Release/IL/System.Private.CoreLib.dll'
+ if not corelib.is_file():
+     parser.error('Build clr.corelib -os libnx -arch arm64 -c Release /p:PublicSign=true first')
++if args.native_only:
++    subprocess.run([sys.executable, str(source/'validate-qcalls.py'), str(corelib), str(target.with_suffix('.elf'))], stdout=subprocess.DEVNULL, check=True)
++    sys.exit()
+ managed = output / 'managed'
+ if managed.exists():
+     shutil.rmtree(managed)
+diff --git a/src/coreclr/pal/tests/libnx/host/main.cpp b/src/coreclr/pal/tests/libnx/host/main.cpp
+index 730aa9acef53e9e9fd7862c0488bec7aeed0c227..a2284c4485e6a9d9931dbc6201e87a5939d89169 100644
+--- a/src/coreclr/pal/tests/libnx/host/main.cpp
++++ b/src/coreclr/pal/tests/libnx/host/main.cpp
+@@ -75,15 +75,30 @@ static void* BclWatchdog(void*)
+ #endif
+ extern "C" { unsigned __nx_applet_exit_mode = 1; }
+ static FILE* output;
++#ifdef HOST_APPLICATION_ENTRY
++// File probing can try many non-existent paths for a single assembly.
++// Keep the full diagnostics for runtime probes. In a game, opt into this
++// particular high-volume trace before starting CoreCLR.
++static bool traceFileOpens;
++#endif
++// Each line waited for the SD card, most of them on the main thread while the game starts, about a second in all.
++// While it loads they stay in memory, and a quiet thread writes them several times a second (host/bootcache.c).
++static bool s_keepLines;
++extern "C" void HostKeepDiagnostics(int keep) { __atomic_store_n(&s_keepLines, keep != 0, __ATOMIC_RELEASE); if (output) fflush(output); }
++extern "C" void HostWriteDiagnostics() { if (output) fflush(output); }
++static void WriteLine() { if (!__atomic_load_n(&s_keepLines, __ATOMIC_ACQUIRE)) fflush(output); }
+ extern "C" void HostProtectionTrace(void* address, size_t size, unsigned protection, int result, unsigned error)
+ {
+-    if (output) fprintf(output, "VirtualProtect address=%p size=%zu protect=%x result=%d error=%u\n", address, size, protection, result, error);
++    if (output) fprintf(output, "VirtualProtect address=%p size=%zu protect=%x result=%d error=%u\n", address, size, protection, result, error), WriteLine();
+ }
+-extern "C" void LibnxRuntimeDiagnostic(const char* text) { if (output) fprintf(output, "NATIVE: %s\n", text); }
+-extern "C" void HostStackReservationTrace(size_t size, void* result) { if (output) fprintf(output, "StackReservation size=%zu result=%p\n", size, result); }
++extern "C" void LibnxRuntimeDiagnostic(const char* text) { if (output) fprintf(output, "NATIVE: %s\n", text), WriteLine(); }
++extern "C" void HostStackReservationTrace(size_t size, void* result) { if (output) fprintf(output, "StackReservation size=%zu result=%p\n", size, result), WriteLine(); }
+ extern "C" void HostDumpStackMap();
+ extern "C" void HostFileTrace(const uint16_t* path, void* result, unsigned error)
+ {
++#ifdef HOST_APPLICATION_ENTRY
++    if (!traceFileOpens) return;
++#endif
+     char text[256]; size_t length = 0;
+     if (path) for (; length < sizeof(text) - 1 && path[length]; ++length)
+         text[length] = path[length] < 128 ? char(path[length]) : '?';
+@@ -127,15 +142,21 @@ extern "C" void HostManagedProgress(int phase, int value) {
+ #endif
+ }
+ extern "C" void HostFlushDiagnostics() { fflush(nullptr); }
+-static void error_writer(const char* text) { fprintf(output, "CORECLR: %s\n", text); }
++static void error_writer(const char* text) { fprintf(output, "CORECLR: %s\n", text); fflush(output); }
+ // Optional integration object, registered through the ordinary embedding API.
+ extern "C" void* HostResolvePInvoke(const char* library, const char* entry) __attribute__((weak));
+ extern "C" int HostConfigureApplication() __attribute__((weak));
++extern "C" const char* HostEntryAssembly() __attribute__((weak));
+ int main(int argc, char** argv)
+ {
++    mkdir("sdmc:" HOST_MANAGED_DIR "/system", 0777);
+     output = fopen("sdmc:" HOST_LOG_PREFIX "-probe.txt", "w");
+     if (!output) return 1;
++#ifdef HOST_APPLICATION_ENTRY
++    setvbuf(output, nullptr, _IOFBF, 16384);
++#else
+     setvbuf(output, nullptr, _IONBF, 0);
++#endif
+     if (freopen("sdmc:" HOST_LOG_PREFIX "-stderr.txt", "w", stderr))
+         setvbuf(stderr, nullptr, _IONBF, 0);
+     if (freopen("sdmc:" HOST_LOG_PREFIX "-stdout.txt", "w", stdout))
+@@ -185,25 +206,43 @@ int main(int argc, char** argv)
+         fprintf(output, "FAIL application configuration\n");
+         return 1;
+     }
++#ifdef HOST_APPLICATION_ENTRY
++    const char* trace = getenv("CELESTE64_TRACE_FILES");
++    traceFileOpens = trace && strcmp(trace, "1") == 0;
++    fprintf(output, "Application path=%s traceFiles=%d\n", argv[0], (int)traceFileOpens);
++#endif
+     coreclr_set_error_writer(error_writer);
+     void* host = nullptr;
+     unsigned domain = 0;
+     std::string platformAssemblies;
+-    DIR* assemblies = opendir("sdmc:" HOST_MANAGED_DIR);
+-    if (!assemblies) { fprintf(output, "FAIL missing managed deployment\n"); return 1; }
+-    while (dirent* entry = readdir(assemblies)) {
+-        size_t length = strlen(entry->d_name);
+-        if (length < 4 || strcmp(entry->d_name + length - 4, ".dll") != 0 || strcmp(entry->d_name, HOST_ENTRY_ASSEMBLY) == 0) continue;
+-        if (!platformAssemblies.empty()) platformAssemblies += ':';
+-        platformAssemblies += HOST_MANAGED_DIR "/";
+-        platformAssemblies += entry->d_name;
++    std::string seenDlls = ":";
++    const char* scanDirs[] = { HOST_MANAGED_DIR "/system", HOST_MANAGED_DIR };
++    int scanned = 0;
++    for (int di = 0; di < 2; di++) {
++        std::string sdPath = std::string("sdmc:") + scanDirs[di];
++        DIR* assemblies = opendir(sdPath.c_str());
++        if (!assemblies) continue;
++        scanned++;
++        while (dirent* entry = readdir(assemblies)) {
++            size_t length = strlen(entry->d_name);
++            if (length < 4 || strcmp(entry->d_name + length - 4, ".dll") != 0 || strcmp(entry->d_name, HOST_ENTRY_ASSEMBLY) == 0) continue;
++            std::string marker = std::string(":") + entry->d_name + ":";
++            if (seenDlls.find(marker) != std::string::npos) continue;
++            seenDlls += entry->d_name;
++            seenDlls += ':';
++            if (!platformAssemblies.empty()) platformAssemblies += ':';
++            platformAssemblies += scanDirs[di];
++            platformAssemblies += '/';
++            platformAssemblies += entry->d_name;
++        }
++        closedir(assemblies);
+     }
+-    closedir(assemblies);
++    if (!scanned) { fprintf(output, "FAIL missing managed deployment\n"); return 1; }
+     char resolver[32];
+     snprintf(resolver, sizeof(resolver), "%llu", (unsigned long long)reinterpret_cast<uintptr_t>(HostResolvePInvoke));
+ #ifdef HOST_APPLICATION_ENTRY
+     const char* keys[] = {"APP_PATHS", "TRUSTED_PLATFORM_ASSEMBLIES", "System.Globalization.Invariant", "APP_CONTEXT_BASE_DIRECTORY", "PINVOKE_OVERRIDE"};
+-    const char* values[] = {HOST_MANAGED_DIR, platformAssemblies.c_str(), "true", HOST_MANAGED_DIR "/", resolver};
++    const char* values[] = {HOST_MANAGED_DIR "/system:" HOST_MANAGED_DIR, platformAssemblies.c_str(), "true", HOST_MANAGED_DIR "/", resolver};
+     int propertyCount = HostResolvePInvoke ? 5 : 4;
+ #else
+     const char* keys[] = {"APP_PATHS", "TRUSTED_PLATFORM_ASSEMBLIES", "System.Globalization.Invariant", "PINVOKE_OVERRIDE"};
+@@ -234,8 +273,11 @@ int main(int argc, char** argv)
+         __atomic_store_n(&suspensionControl[2], -1, __ATOMIC_RELEASE);
+         pthread_join(watchdog, nullptr);
+ #elif defined(HOST_APPLICATION_ENTRY)
+-        fprintf(output, "APPLICATION_ENTRY " HOST_MANAGED_DIR "/" HOST_ENTRY_ASSEMBLY "\n");
+-        result = coreclr_execute_assembly(host, domain, 0, nullptr, HOST_MANAGED_DIR "/" HOST_ENTRY_ASSEMBLY, &exit_code);
++        const char* entryName = (HostEntryAssembly && HostEntryAssembly()) ? HostEntryAssembly() : HOST_ENTRY_ASSEMBLY;
++        char entryPath[512];
++        snprintf(entryPath, sizeof(entryPath), "%s/%s", HOST_MANAGED_DIR, entryName);
++        fprintf(output, "APPLICATION_ENTRY %s\n", entryPath);
++        result = coreclr_execute_assembly(host, domain, 0, nullptr, entryPath, &exit_code);
+ #else
+         result = coreclr_execute_assembly(host, domain, 1, arguments, HOST_MANAGED_DIR "/Probe.dll", &exit_code);
+ #endif
+diff --git a/src/coreclr/pal/tests/libnx/host/trace.cpp b/src/coreclr/pal/tests/libnx/host/trace.cpp
+index a14befdb88e29725fdeaa590a8dc95967af4a29b..75197f74eae4f50e3be1a22079eb500698ec021c 100644
+--- a/src/coreclr/pal/tests/libnx/host/trace.cpp
++++ b/src/coreclr/pal/tests/libnx/host/trace.cpp
+@@ -65,17 +65,40 @@ extern "C" int PALAPI __wrap_WideCharToMultiByte(UINT page, DWORD flags, LPCWSTR
+     return result;
+ }
+ 
++// The last hardware fault turned into a managed exception. Two threads may mix theirs: it is only a hint.
++struct Fault { uint64_t pc, lr, sp, far, registers[29]; unsigned esr, description; };
++static Fault s_lastFault;
++static unsigned s_faults;
++static void TraceFault(const Fault& fault)
++{
++    // One line: each of them may wait for the SD card.
++    char text[900];
++    int length = snprintf(text, sizeof(text), "NativeFault pc=%llx lr=%llx sp=%llx far=%llx esr=%x desc=%x",
++        (unsigned long long)fault.pc, (unsigned long long)fault.lr, (unsigned long long)fault.sp,
++        (unsigned long long)fault.far, fault.esr, fault.description);
++    for (unsigned i = 0; i < 29 && length > 0 && length < (int)sizeof(text); ++i)
++        length += snprintf(text + length, sizeof(text) - length, " x%u=%llx", i, (unsigned long long)fault.registers[i]);
++    LibnxRuntimeDiagnostic(text);
++}
++
+ // Diagnostic host only: observe native termination without changing its result.
+ extern "C" void __real_abort() __attribute__((noreturn));
+ extern "C" void __real_exit(int) __attribute__((noreturn));
+ extern "C" void __real__exit(int) __attribute__((noreturn));
+ extern "C" void HostFlushDiagnostics();
++extern "C" void HostKeepDiagnostics(int);
+ static void TraceTermination(const char* operation, int code)
+ {
+     char text[180];
++    HostKeepDiagnostics(0);
+     HostFlushDiagnostics();
+     snprintf(text, sizeof(text), "%s code=%d", operation, code);
+     LibnxRuntimeDiagnostic(text);
++    if (s_faults > 3) {
++        snprintf(text, sizeof(text), "NativeFaults total=%u, the last one:", s_faults);
++        LibnxRuntimeDiagnostic(text);
++        TraceFault(s_lastFault);
++    }
+     uintptr_t* frame = static_cast<uintptr_t*>(__builtin_frame_address(0));
+     for (unsigned i = 0; i < 48 && frame; ++i) {
+         MemoryInfo info; uint32_t page;
+@@ -89,7 +112,9 @@ static void TraceTermination(const char* operation, int code)
+         frame = next;
+     }
+ }
+-extern "C" void __wrap_abort() { TraceTermination("abort", 0); __real_abort(); }
++// The application may end the process its own way, for unattended tests.
++extern "C" void HostAborting() __attribute__((weak));
++extern "C" void __wrap_abort() { TraceTermination("abort", 0); if (HostAborting) HostAborting(); __real_abort(); }
+ extern "C" void __wrap_exit(int code) { TraceTermination("exit", code); __real_exit(code); }
+ extern "C" void __wrap__exit(int code) { TraceTermination("_exit", code); __real__exit(code); }
+ 
+@@ -97,14 +122,13 @@ extern "C" void __wrap__exit(int code) { TraceTermination("_exit", code); __real
+ extern "C" void __real_PAL_LibnxBeginException(LibnxExceptionState*) __attribute__((noreturn));
+ extern "C" void __wrap_PAL_LibnxBeginException(LibnxExceptionState* state)
+ {
+-    char text[220];
+-    snprintf(text, sizeof(text), "NativeFault pc=%llx lr=%llx sp=%llx far=%llx esr=%x desc=%x",
+-        (unsigned long long)state->context.pc.x, (unsigned long long)state->context.lr,
+-        (unsigned long long)state->context.sp, (unsigned long long)state->far, state->esr, state->description);
+-    LibnxRuntimeDiagnostic(text);
+-    for (unsigned i = 0; i < 29; ++i) {
+-        snprintf(text, sizeof(text), "NativeRegister x%u=%llx", i, (unsigned long long)state->context.cpu_gprs[i].x);
+-        LibnxRuntimeDiagnostic(text);
+-    }
++    // Managed code may catch a null reference at every update of the game, and each line
++    // written here waits for the SD card. Write the first ones, keep the last one for the end.
++    unsigned number = __atomic_fetch_add(&s_faults, 1, __ATOMIC_RELAXED);
++    Fault& fault = s_lastFault;
++    fault.pc = state->context.pc.x; fault.lr = state->context.lr; fault.sp = state->context.sp;
++    fault.far = state->far; fault.esr = state->esr; fault.description = state->description;
++    for (unsigned i = 0; i < 29; ++i) fault.registers[i] = state->context.cpu_gprs[i].x;
++    if (number < 3) TraceFault(fault);
+     __real_PAL_LibnxBeginException(state);
+ }
+diff --git a/src/coreclr/tools/Common/Compiler/CompilerTypeSystemContext.cs b/src/coreclr/tools/Common/Compiler/CompilerTypeSystemContext.cs
+index 8ecd0fb034d223abe8c0e319244dd2b131d20779..86c8ca72136733fe937b463306e13c2397de3f23 100644
+--- a/src/coreclr/tools/Common/Compiler/CompilerTypeSystemContext.cs
++++ b/src/coreclr/tools/Common/Compiler/CompilerTypeSystemContext.cs
+@@ -174,6 +174,12 @@ public static unsafe PEReader OpenPEFile(string filePath, out MemoryMappedViewAc
+ 
+                 return peReader;
+             }
++            catch (Exception ex) when (ex is IOException or PlatformNotSupportedException or NotSupportedException)
++            {
++                mappedViewAccessor = null;
++                byte[] bytes = File.ReadAllBytes(filePath);
++                return new PEReader(System.Collections.Immutable.ImmutableArray.Create(bytes));
++            }
+             finally
+             {
+                 accessor?.Dispose();
+diff --git a/src/coreclr/tools/Common/JitInterface/JitConfigProvider.cs b/src/coreclr/tools/Common/JitInterface/JitConfigProvider.cs
+index 459e20a8b94b81e3aefb38dbceb117c065b85449..eae0f4606aa1d86bc20b07e00258afd36d092818 100644
+--- a/src/coreclr/tools/Common/JitInterface/JitConfigProvider.cs
++++ b/src/coreclr/tools/Common/JitInterface/JitConfigProvider.cs
+@@ -48,16 +48,16 @@ public static JitConfigProvider Instance
+                 {
+                     if (!string.IsNullOrEmpty(jitPath))
+                     {
+-                        libHandle = NativeLibrary.Load(jitPath);
++                        NativeLibrary.TryLoad(jitPath, out libHandle);
+                     }
+                     else
+                     {
+-                        libHandle = NativeLibrary.Load("clrjit_" + GetTargetSpec(target), assembly, searchPath);
++                        NativeLibrary.TryLoad("clrjit_" + GetTargetSpec(target), assembly, searchPath, out libHandle);
+                     }
+                 }
+                 if (libName == CorInfoImpl.JitSupportLibrary)
+                 {
+-                    libHandle = NativeLibrary.Load("jitinterface_" + RuntimeInformation.ProcessArchitecture.ToString().ToLowerInvariant(), assembly, searchPath);
++                    NativeLibrary.TryLoad("jitinterface_" + RuntimeInformation.ProcessArchitecture.ToString().ToLowerInvariant(), assembly, searchPath, out libHandle);
+                 }
+                 return libHandle;
+             });
+diff --git a/src/coreclr/tools/Common/TypeSystem/Ecma/SymbolReader/PortablePdbSymbolReader.cs b/src/coreclr/tools/Common/TypeSystem/Ecma/SymbolReader/PortablePdbSymbolReader.cs
+index 36752e1ae968bac2dc267628f96f978081db687f..0e24a6a311179120171a399f66ae4fd7a86e5532 100644
+--- a/src/coreclr/tools/Common/TypeSystem/Ecma/SymbolReader/PortablePdbSymbolReader.cs
++++ b/src/coreclr/tools/Common/TypeSystem/Ecma/SymbolReader/PortablePdbSymbolReader.cs
+@@ -54,6 +54,11 @@ private static unsafe MetadataReader TryOpenMetadataFile(string filePath, Metada
+ 
+                 return metadataReader;
+             }
++            catch (Exception ex) when (ex is IOException or PlatformNotSupportedException or NotSupportedException)
++            {
++                mappedViewAccessor = null;
++                return null;
++            }
+             finally
+             {
+                 accessor?.Dispose();
+diff --git a/src/coreclr/tools/aot/crossgen2/crossgen2.props b/src/coreclr/tools/aot/crossgen2/crossgen2.props
+index d2ed5e4bfccefa511f766c6ab90312f850c4cfa4..88a257a8fabf1e864ea561f079186664631411bd 100644
+--- a/src/coreclr/tools/aot/crossgen2/crossgen2.props
++++ b/src/coreclr/tools/aot/crossgen2/crossgen2.props
+@@ -49,7 +49,7 @@
+     <JitInterfaceLibraryName>$(_LibPrefix)jitinterface_$(TargetArchitectureForSharedLibraries)$(_LibSuffix)</JitInterfaceLibraryName>
+   </PropertyGroup>
+ 
+-  <ItemGroup>
++  <ItemGroup Condition="'$(SkipNativeJitCopy)' != 'true'">
+     <Content Include="$(CoreCLRArtifactsPath)/$(CrossHostArch)/$(JitInterfaceLibraryName)"
+       CopyToOutputDirectory="PreserveNewest"
+       CopyToPublishDirectory="PreserveNewest"
+diff --git a/src/coreclr/vm/arm64/patchedcode.S b/src/coreclr/vm/arm64/patchedcode.S
+index 248375142d2c499585bc47d19df3a5dc31c4d37e..0a136c558cdf90f594da7c49a8c073ad3f1ed496 100644
+--- a/src/coreclr/vm/arm64/patchedcode.S
++++ b/src/coreclr/vm/arm64/patchedcode.S
+@@ -197,9 +197,22 @@ LEAF_END JIT_PatchedCodeLast, _TEXT
+ //
+ //
+ 
++// Celeste NX: on this processor, what follows a store-release waits until all the stores before it are done.
++// It was 3 % of the time of the game. Measured on the console, with four stores before:
++// stlr 26.5 ns, dmb ishst + str 18 ns, str 4 ns, and 4.5 ns to find that the reference is there already.
++// - Storing what is already there changes nothing for the garbage collector nor for other threads: only read then.
++// - The barrier keeps the stores that fill an object before the one that publishes it, as .NET promises. The release
++//   also kept the loads before it; the Cortex-A57 makes a store visible only once the loads before it are done.
+ .macro WRITE_BARRIER_ENTRY_STUB start
+ FIXUP_LABEL(\start):
+-    stlr  x15, [x14]
++    ldr   x12, [x14]
++    cmp   x12, x15
++    bne   LOCAL_LABEL(Store\@)
++    add   x14, x14, 8
++    ret   lr
++LOCAL_LABEL(Store\@):
++    dmb   ishst
++    str   x15, [x14]
+ .endm
+ 
+ 
+diff --git a/src/coreclr/vm/eeconfig.cpp b/src/coreclr/vm/eeconfig.cpp
+index 1459142e68ce154cb62d79a7f3fbf8c941f22646..8c8eb9b994aea7600a10dea6debb4abb7c241fc9 100644
+--- a/src/coreclr/vm/eeconfig.cpp
++++ b/src/coreclr/vm/eeconfig.cpp
+@@ -456,9 +456,11 @@ HRESULT EEConfig::sync()
+ 
+ #if defined(FEATURE_READYTORUN)
+ #ifdef TARGET_LIBNX
+-    // Available ReadyToRun producers do not emit the Horizon ABI or its
+-    // cooperative GC polls. Compile their IL through the target JIT instead.
+-    fReadyToRun = false;
++    // Stock ReadyToRun producers do not emit the cooperative GC polls Horizon
++    // needs. Only images built with this tree's LIBNX_AOT_POLLS compiler may be
++    // used, so the host has to opt in.
++    fReadyToRun = CLRConfig::IsConfigOptionSpecified(W("ReadyToRun")) &&
++        CLRConfig::GetConfigValue(CLRConfig::EXTERNAL_ReadyToRun) != 0;
+ #else
+     fReadyToRun = CLRConfig::GetConfigValue(CLRConfig::EXTERNAL_ReadyToRun);
+ #endif
+diff --git a/src/coreclr/vm/jitinterface.cpp b/src/coreclr/vm/jitinterface.cpp
+index 74bab557b4416d40c366dc8b49b1dd4019a1965a..08d3a55032bda2836487faeef6fdf4088ff3c82b 100644
+--- a/src/coreclr/vm/jitinterface.cpp
++++ b/src/coreclr/vm/jitinterface.cpp
+@@ -1230,6 +1230,8 @@ size_t CEEInfo::getClassStaticDynamicInfo(CORINFO_CLASS_HANDLE cls)
+     return result;
+ }
+ 
++__thread int t_classesNotReady;
++
+ CorInfoHelpFunc CEEInfo::getSharedStaticsHelper(FieldDesc * pField, MethodTable * pFieldMT)
+ {
+     STANDARD_VM_CONTRACT;
+@@ -1417,7 +1419,10 @@ void CEEInfo::getFieldInfo (CORINFO_RESOLVED_TOKEN * pResolvedToken,
+ 
+             // We are not going through a helper. The constructor has to be triggered explicitly.
+             if (!pFieldMT->IsClassInitedOrPreinited())
++            {
++                t_classesNotReady++;
+                 fieldFlags |= CORINFO_FLG_FIELD_INITCLASS;
++            }
+         }
+         else
+         {
+@@ -1515,7 +1520,10 @@ void CEEInfo::getFieldInfo (CORINFO_RESOLVED_TOKEN * pResolvedToken,
+ 
+                 // We are not going through a helper. The constructor has to be triggered explicitly.
+                 if (!pFieldMT->IsClassInitedOrPreinited())
++                {
++                    t_classesNotReady++;
+                     fieldFlags |= CORINFO_FLG_FIELD_INITCLASS;
++                }
+ 
+                 GCX_COOP();
+ 
+@@ -3921,6 +3929,7 @@ CorInfoInitClassResult CEEInfo::initClass(
+         goto exit;
+     }
+ 
++    t_classesNotReady++;
+     result = CORINFO_INITCLASS_USE_HELPER;
+     }
+ exit: ;
+@@ -12148,6 +12157,8 @@ bool CEEInfo::getStaticFieldContent(CORINFO_FIELD_HANDLE fieldHnd, uint8_t* buff
+     // class construction.
+     pEnclosingMT->EnsureStaticDataAllocated();
+ 
++    if (!field->IsThreadStatic() && IsFdInitOnly(field->GetAttributes()) && !pEnclosingMT->IsClassInitedOrPreinited())
++        t_classesNotReady++;
+     if (!field->IsThreadStatic() && pEnclosingMT->IsClassInitedOrPreinited() && IsFdInitOnly(field->GetAttributes()))
+     {
+         if (field->IsObjRef())
+diff --git a/src/coreclr/vm/method.cpp b/src/coreclr/vm/method.cpp
+index df61e7b785a331a86fbc7c6e329635e1cf169b71..42973694e876578ada9f5536bca54c94411dae84 100644
+--- a/src/coreclr/vm/method.cpp
++++ b/src/coreclr/vm/method.cpp
+@@ -3992,3 +3992,24 @@ void MethodDesc::PrepareForUseAsAFunctionPointer()
+     SetValueTypeParametersLoaded();
+ }
+ #endif //!DACCESS_COMPILE
++
++#ifdef TARGET_LIBNX
++// For profiles made by the host: the method whose code contains this address. Returns the length, 0 if there is none.
++extern "C" int coreclr_libnx_method_name(void* address, char* name, int size)
++{
++    MethodDesc* pMD = ExecutionManager::GetCodeMethodDesc((PCODE)address);
++    if (pMD == NULL) return 0;
++    int length = 0;
++    EX_TRY
++    {
++        SString type, method;
++        pMD->GetMethodInfoNoSig(type, method);
++        length = snprintf(name, size, "%s::%s", type.GetUTF8(), method.GetUTF8());
++    }
++    EX_CATCH
++    {
++    }
++    EX_END_CATCH
++    return length < 0 ? 0 : length < size ? length : size - 1;
++}
++#endif
+diff --git a/src/coreclr/vm/prestub.cpp b/src/coreclr/vm/prestub.cpp
+index 9336a11d44f31753f5a6daf5b11672e73bf5340b..ea28a6936174a86137e7fdcbd89084905e8e4cef 100644
+--- a/src/coreclr/vm/prestub.cpp
++++ b/src/coreclr/vm/prestub.cpp
+@@ -904,6 +904,10 @@ PCODE MethodDesc::JitCompileCodeLockedEventWrapper(PrepareCodeConfig* pConfig, J
+     return pCode;
+ }
+ 
++#ifdef TARGET_LIBNX
++void NoteFirstCompilation(MethodDesc *method); // tieredcompilation.cpp
++#endif
++
+ PCODE MethodDesc::JitCompileCodeLocked(PrepareCodeConfig* pConfig, COR_ILMETHOD_DECODER* pilHeader, JitListLockEntry* pEntry, ULONG* pSizeOfCode, bool *pIsInterpreterCode)
+ {
+     STANDARD_VM_CONTRACT;
+@@ -1036,6 +1040,11 @@ PCODE MethodDesc::JitCompileCodeLocked(PrepareCodeConfig* pConfig, COR_ILMETHOD_
+     }
+ #endif
+ 
++#ifdef TARGET_LIBNX
++    if (pConfig->GetCodeVersion().IsDefaultVersion())
++        NoteFirstCompilation(this);
++#endif
++
+     // We succeeded in jitting the code, and our jitted code is the one that's going to run now.
+     pEntry->m_hrResultCode = S_OK;
+ 
+diff --git a/src/coreclr/vm/readytoruninfo.cpp b/src/coreclr/vm/readytoruninfo.cpp
+index dee2504a6379017a155e97a1dc250a0642d36b37..0c184281ddb01679bf13ba3a1e4ee796b4cc26fa 100644
+--- a/src/coreclr/vm/readytoruninfo.cpp
++++ b/src/coreclr/vm/readytoruninfo.cpp
+@@ -1269,6 +1269,15 @@ PCODE ReadyToRunInfo::GetEntryPoint(MethodDesc * pMD, PrepareCodeConfig* pConfig
+     }
+ 
+     _ASSERTE(id < m_nRuntimeFunctions);
++#ifdef TARGET_LIBNX
++    // Hooks overwrite the first 16 bytes of a method. Precompiled methods are
++    // packed next to each other, so leave shorter ones to the JIT.
++    if (id + 1 < m_nRuntimeFunctions &&
++        m_pRuntimeFunctions[id + 1].BeginAddress - m_pRuntimeFunctions[id].BeginAddress < 16)
++    {
++        goto done;
++    }
++#endif
+     pEntryPoint = dac_cast<TADDR>(GetImage()->GetBase()) + m_pRuntimeFunctions[id].BeginAddress;
+     m_pCompositeInfo->SetMethodDescForEntryPointInNativeImage(pEntryPoint, pMD);
+ 
+diff --git a/src/coreclr/vm/tieredcompilation.cpp b/src/coreclr/vm/tieredcompilation.cpp
+index 8f1b36eeac43ecd6e12f1c0e928f24996a8646d8..2f3e1a6a3b09154bddee2275b829a5f5f7d8a780 100644
+--- a/src/coreclr/vm/tieredcompilation.cpp
++++ b/src/coreclr/vm/tieredcompilation.cpp
+@@ -938,6 +938,8 @@ void TieredCompilationManager::OptimizeMethod(NativeCodeVersion nativeCodeVersio
+ 
+ // Compiles new optimized code for a method.
+ // Called on a background thread.
++extern __thread int t_classesNotReady;
++static bool HotMethodCompiled(MethodDesc *method, NativeCodeVersion version);
+ BOOL TieredCompilationManager::CompileCodeVersion(NativeCodeVersion nativeCodeVersion)
+ {
+     STANDARD_VM_CONTRACT;
+@@ -953,6 +955,7 @@ BOOL TieredCompilationManager::CompileCodeVersion(NativeCodeVersion nativeCodeVe
+         // in COOP mode since the code already ran.
+         _ASSERTE(!pMethod->HasUnmanagedCallersOnlyAttribute());
+         config->SetCallerGCMode(CallerGCMode::Coop);
++        t_classesNotReady = 0;
+         pCode = pMethod->PrepareCode(config);
+         LOG((LF_TIEREDCOMPILATION, LL_INFO10000, "TieredCompilationManager::CompileCodeVersion Method=0x%pM (%s::%s), code version id=0x%x, code ptr=0x%p\n",
+             pMethod, pMethod->m_pszDebugClassName, pMethod->m_pszDebugMethodName,
+@@ -978,6 +981,8 @@ BOOL TieredCompilationManager::CompileCodeVersion(NativeCodeVersion nativeCodeVe
+     }
+     EX_END_CATCH
+ 
++    if (pCode != (PCODE)NULL && pMethod->IsEligibleForTieredCompilation() && !HotMethodCompiled(pMethod, nativeCodeVersion))
++        pCode = (PCODE)NULL;
+     return pCode != (PCODE)NULL;
+ }
+ 
+@@ -1164,3 +1169,289 @@ bool TieredCompilationManager::IsLockOwnedByCurrentThread()
+ #endif // _DEBUG
+ 
+ #endif // FEATURE_TIERED_COMPILATION && !DACCESS_COMPILE
++
++// Celeste NX: the methods used the most are compiled again, better, while the game is played. The first seconds of
++// a map are slow because of that. The game keeps the list of these methods and gives it back in the menus of the next launch.
++// This file is added at the end of tieredcompilation.cpp by host/build.py.
++#if defined(FEATURE_TIERED_COMPILATION) && !defined(DACCESS_COMPILE)
++static MethodDesc *s_hotMethods[24576];
++static Volatile<LONG> s_hotMethodCount;
++static Volatile<LONG> s_betterCompilations;
++
++// Asked for early and not compiled yet.
++static MethodDesc *s_earlyMethods[64];
++static Volatile<LONG> s_refusedMethods;
++
++// Only the background thread of tiered compilation calls this. False if the new code should not be used.
++static bool HotMethodCompiled(MethodDesc *method, NativeCodeVersion version)
++{
++    s_betterCompilations = s_betterCompilations + 1;
++    bool early = false;
++    {
++        CodeVersionManager::LockHolder lock;
++        for (MethodDesc *&asked : s_earlyMethods)
++        {
++            if (asked != method)
++                continue;
++            asked = nullptr;
++            early = true;
++            break;
++        }
++        if (early && t_classesNotReady != 0)
++        {
++            // Compiled before a class it uses was initialized: the code would check it for ever, and not know the values
++            // of its constants. Forget it, the method gets a better one after its first calls, as usual.
++            version.SetOptimizationTier(NativeCodeVersion::OptimizationTier0);
++            s_refusedMethods = s_refusedMethods + 1;
++            return false;
++        }
++    }
++    LONG count = s_hotMethodCount;
++    if (count < (LONG)ARRAY_SIZE(s_hotMethods) && !method->IsNoMetadata() && !method->HasClassOrMethodInstantiation() && !method->GetLoaderAllocator()->IsCollectible())
++    {
++        s_hotMethods[count] = method;
++        s_hotMethodCount = count + 1;
++    }
++    return true;
++}
++
++// Copies the methods compiled so far, from the one given, in order. Returns how many were copied.
++extern "C" int CelesteHotMethods(void **methods, int start, int max)
++{
++    int copied = 0;
++    for (LONG i = start; i < s_hotMethodCount && copied < max; i++)
++        methods[copied++] = s_hotMethods[i];
++    return copied;
++}
++
++// Queues methods for the better compilation without waiting for their first calls. Returns how many were queued.
++extern "C" int CelesteOptimizeEarly(void **methods, int count)
++{
++    int queued = 0;
++    bool createWorker = false;
++    GCX_PREEMP();
++    for (int i = 0; i < count; i++)
++    {
++        MethodDesc *method = (MethodDesc*)methods[i];
++        EX_TRY
++        {
++            if (method != nullptr && method->IsEligibleForTieredCompilation() && !method->IsNoMetadata() && !method->ContainsGenericVariables())
++            {
++                // The usual first call does this.
++                method->EnsureActive();
++                CodeVersionManager *versions = method->GetCodeVersionManager();
++                CodeVersionManager::LockHolder lock;
++                ILCodeVersion il = versions->GetActiveILCodeVersion(method);
++                NativeCodeVersion active = il.GetActiveNativeCodeVersion(method);
++                if (!active.IsNull() && !active.IsFinalTier() && !il.IsDeoptimized() && !il.HasAnyOptimizedNativeCodeVersion(active))
++                {
++                    for (MethodDesc *&asked : s_earlyMethods)
++                    {
++                        if (asked != nullptr)
++                            continue;
++                        asked = method;
++                        break;
++                    }
++                    GetAppDomain()->GetTieredCompilationManager()->AsyncPromoteToTier1(active, &createWorker);
++                    queued++;
++                }
++            }
++        }
++        EX_CATCH
++        {
++            // The method keeps its usual code, and its usual way to a better one.
++        }
++        EX_END_CATCH
++    }
++    if (createWorker)
++        TieredCompilationManager::CreateBackgroundWorker();
++    return queued;
++}
++
++// How many better compilations are done, whatever the method.
++extern "C" int CelesteBetterCompilations()
++{
++    return s_betterCompilations;
++}
++
++// How many were asked for too early.
++extern "C" int CelesteRefusedCompilations()
++{
++    return s_refusedMethods;
++}
++
++// The first death or the first seconds of a map wait for hundreds of methods that were never called before.
++// The game keeps the list of these too, and has them compiled, as a first call would, in the menus of the next launch.
++static MethodDesc *s_firstMethods[24576];
++static Volatile<LONG> s_firstMethodCount;
++static Volatile<LONG> s_noteFirstMethods;
++static __thread bool t_preparing;
++
++// Any thread, for each method compiled for the first time.
++void NoteFirstCompilation(MethodDesc *method)
++{
++    if (s_noteFirstMethods == 0 || t_preparing || method->IsNoMetadata() || method->HasClassOrMethodInstantiation() || method->GetLoaderAllocator()->IsCollectible())
++        return;
++    LONG at = InterlockedIncrement(&s_firstMethodCount) - 1;
++    if (at < (LONG)ARRAY_SIZE(s_firstMethods))
++        s_firstMethods[at] = method;
++}
++
++// Copies the methods noted so far, from the one given, in order. Returns how many were copied. The first call starts the notes.
++extern "C" int CelesteFirstMethods(void **methods, int start, int max)
++{
++    s_noteFirstMethods = 1;
++    int copied = 0;
++    for (int i = start; i < (int)ARRAY_SIZE(s_firstMethods) && copied < max && s_firstMethods[i] != nullptr; i++)
++        methods[copied++] = s_firstMethods[i];
++    return copied;
++}
++
++// Does what the first call of each method would do before running it. Returns how many had not been called yet.
++extern "C" int CelestePrepareMethods(void **methods, int count)
++{
++    int prepared = 0;
++    GCX_PREEMP();
++    t_preparing = true;
++    for (int i = 0; i < count; i++)
++    {
++        MethodDesc *method = (MethodDesc*)methods[i];
++        EX_TRY
++        {
++            if (method != nullptr && method->IsIL() && !method->IsNoMetadata() && !method->ContainsGenericVariables() && !method->HasUnmanagedCallersOnlyAttribute())
++            {
++                method->EnsureActive();
++                // A virtual method that nothing touched yet has no entry point at all, and would look as if it had been called.
++                if (method->IsVersionableWithVtableSlotBackpatch() && method->GetMethodEntryPointIfExists() == (PCODE)NULL)
++                    method->GetTemporaryEntryPoint();
++                if (method->IsPointingToPrestub())
++                {
++                    method->DoPrestub(NULL);
++                    prepared++;
++                }
++            }
++        }
++        EX_CATCH
++        {
++            // The first call will say what is wrong.
++        }
++        EX_END_CATCH
++    }
++    t_preparing = false;
++    return prepared;
++}
++
++// Measurements only: writes how much memory each type of object takes, and which types point to it.
++// Call it right after a full collection, or the objects that are no longer used count too.
++#include "typestring.h"
++struct HeapLine { MethodTable *type, *owner; size_t count, bytes; };
++struct HeapTable { enum { Size = 1 << 18 }; HeapLine *lines; size_t objects, bytes; MethodTable *owner; Object *holder; Object *samples[80][2]; int sampled; };
++
++static void HeapAdd(HeapTable *table, MethodTable *type, MethodTable *owner, size_t bytes)
++{
++    size_t at = ((size_t)type * 0x9E3779B97F4A7C15ull ^ (size_t)owner * 0xC2B2AE3D27D4EB4Full) >> 40;
++    for (int tries = 0; tries < 64; tries++, at++)
++    {
++        HeapLine &line = table->lines[at & (HeapTable::Size - 1)];
++        if (line.type == nullptr)
++        {
++            line.type = type;
++            line.owner = owner;
++        }
++        if (line.type != type || line.owner != owner)
++            continue;
++        line.count++;
++        line.bytes += bytes;
++        return;
++    }
++}
++
++static bool HeapReference(Object *object, void *context)
++{
++    HeapTable *table = (HeapTable*)context;
++    if (object != nullptr)
++    {
++        HeapAdd(table, object->GetGCSafeMethodTable(), table->owner, object->GetSize());
++        // Some of the bytes held by arrays of anything, whose types say nothing.
++        if (table->sampled < 80 && object->GetSize() > 4096 && table->owner == g_pPredefinedArrayTypes[ELEMENT_TYPE_OBJECT].GetMethodTable()
++            && object->GetGCSafeMethodTable() == g_pPredefinedArrayTypes[ELEMENT_TYPE_U1].GetMethodTable()
++            && (((size_t)object >> 4) * 0x9E3779B97F4A7C15ull >> 58) == 0)
++        {
++            table->samples[table->sampled][0] = table->holder;
++            table->samples[table->sampled++][1] = object;
++        }
++    }
++    return true;
++}
++
++static bool HeapObject(Object *object, void *context)
++{
++    HeapTable *table = (HeapTable*)context;
++    MethodTable *type = object->GetGCSafeMethodTable();
++    const size_t bytes = object->GetSize();
++    table->objects++;
++    table->bytes += bytes;
++    HeapAdd(table, type, nullptr, bytes);
++    if (type != g_pFreeObjectMethodTable && type->ContainsGCPointersOrCollectible())
++    {
++        table->owner = type;
++        table->holder = object;
++        GCHeapUtilities::GetGCHeap()->DiagWalkObject(object, HeapReference, table);
++    }
++    return true;
++}
++
++extern "C" int CelesteHeapTypes(const char *path)
++{
++    HeapTable table = {};
++    table.lines = (HeapLine*)calloc(HeapTable::Size, sizeof(HeapLine));
++    if (table.lines == nullptr)
++        return 0;
++    ThreadSuspend::SuspendEE(ThreadSuspend::SUSPEND_OTHER);
++    IGCHeap *heap = GCHeapUtilities::GetGCHeap();
++    heap->DiagWalkHeapWithACHandling(HeapObject, &table, heap->GetMaxGeneration(), true);
++    ThreadSuspend::RestartEE(FALSE, TRUE);
++    FILE *file = fopen(path, "w");
++    if (file != nullptr)
++    {
++        fprintf(file, "%zu objects, %zu bytes. Lines: bytes, objects, type, pointed to by\n", table.objects, table.bytes);
++        for (int i = 0; i < HeapTable::Size; i++)
++        {
++            const HeapLine &line = table.lines[i];
++            if (line.bytes < 65536)
++                continue;
++            EX_TRY
++            {
++                GCX_COOP();
++                SString type, owner;
++                TypeString::AppendType(type, TypeHandle(line.type), TypeString::FormatNamespace);
++                if (line.owner != nullptr)
++                    TypeString::AppendType(owner, TypeHandle(line.owner), TypeString::FormatNamespace);
++                fprintf(file, "%zu\t%zu\t%s\t%s\n", line.bytes, line.count, type.GetUTF8(), owner.GetUTF8());
++            }
++            EX_CATCH
++            {
++            }
++            EX_END_CATCH
++        }
++        {
++            GCX_COOP();
++            for (int i = 0; i < table.sampled; i++) // Right or not: the objects may have moved since. Old objects rarely do.
++            {
++                Object *held = table.samples[i][1];
++                const char *content = (const char *)held + 16;
++                char text[33];
++                for (int c = 0; c < 32; c++)
++                {
++                    text[c] = content[c] >= 32 && content[c] < 127 ? content[c] : '.';
++                }
++                text[32] = 0;
++                fprintf(file, "sample: held by %p of %zu bytes, %zu bytes: %s\n", (void*)table.samples[i][0], table.samples[i][0]->GetSize(), held->GetSize(), text);
++            }
++        }
++        fclose(file);
++    }
++    free(table.lines);
++    return (int)(table.bytes >> 20);
++}
++#endif
+diff --git a/src/libraries/System.Console/src/System/ConsolePal.Wasi.cs b/src/libraries/System.Console/src/System/ConsolePal.Wasi.cs
+index 4022de1a439fe6484a8eca6d31fe09b46de3e502..c45f50ff8ca793272fd6c7b70b43b43ba5fd20de 100644
+--- a/src/libraries/System.Console/src/System/ConsolePal.Wasi.cs
++++ b/src/libraries/System.Console/src/System/ConsolePal.Wasi.cs
+@@ -59,25 +59,28 @@ internal static TextReader GetOrCreateReader()
+ 
+         public static bool KeyAvailable => false;
+ 
+-        public static ConsoleKeyInfo ReadKey(bool intercept) => throw new PlatformNotSupportedException();
++        public static ConsoleKeyInfo ReadKey(bool intercept) => throw new InvalidOperationException(SR.InvalidOperation_ConsoleReadKeyOnFile);
+ 
++        // There is no terminal: like on Unix with the output in a file, what only changes how it looks does nothing.
+         public static bool TreatControlCAsInput
+         {
+-            get => throw new PlatformNotSupportedException();
+-            set => throw new PlatformNotSupportedException();
++            get => false;
++            set { }
+         }
+ 
++        private const ConsoleColor UnknownColor = (ConsoleColor)(-1);
++
+         public static ConsoleColor ForegroundColor
+         {
+-            get => throw new PlatformNotSupportedException();
+-            set => throw new PlatformNotSupportedException();
++            get => UnknownColor;
++            set { }
+         }
+         public static ConsoleColor BackgroundColor
+         {
+-            get => throw new PlatformNotSupportedException();
+-            set => throw new PlatformNotSupportedException();
++            get => UnknownColor;
++            set { }
+         }
+-        public static void ResetColor() => throw new PlatformNotSupportedException();
++        public static void ResetColor() { }
+ 
+         public static bool NumberLock { get { throw new PlatformNotSupportedException(); } }
+ 
+@@ -93,13 +96,13 @@ public static int CursorSize
+         public static string Title
+         {
+             get { throw new PlatformNotSupportedException(); }
+-            set => throw new PlatformNotSupportedException();
++            set { }
+         }
+ 
+-        public static void Beep() => throw new PlatformNotSupportedException();
++        public static void Beep() { }
+ 
+-        public static void Clear() => throw new PlatformNotSupportedException();
+-        public static void SetCursorPosition(int left, int top) => throw new PlatformNotSupportedException();
++        public static void Clear() { }
++        public static void SetCursorPosition(int left, int top) { }
+         public static bool IsInputRedirectedCore() => true;
+         public static bool IsOutputRedirectedCore() => true;
+         public static bool IsErrorRedirectedCore() => true;
+@@ -160,7 +163,8 @@ public static int WindowHeight
+ 
+         private static void GetWindowSize(out int width, out int height)
+         {
+-            throw new PlatformNotSupportedException();
++            width = 80;
++            height = 25;
+         }
+ 
+         public static void SetWindowSize(int width, int height)
+@@ -171,15 +175,12 @@ public static void SetWindowSize(int width, int height)
+         public static bool CursorVisible
+         {
+             get { throw new PlatformNotSupportedException(); }
+-            set
+-            {
+-                throw new PlatformNotSupportedException();
+-            }
++            set { }
+         }
+ 
+         public static (int Left, int Top) GetCursorPosition()
+         {
+-            throw new PlatformNotSupportedException();
++            return (0, 0);
+         }
+ 
+         /// <summary>Creates an encoding from the current environment.</summary>
+diff --git a/src/libraries/System.Diagnostics.Process/src/System.Diagnostics.Process.csproj b/src/libraries/System.Diagnostics.Process/src/System.Diagnostics.Process.csproj
+index ad692fafc90f2c1c8d3a540d1a31fd659dee8b26..4e9a7369d4dabe0c40c3390c3e1da8a40821b085 100644
+--- a/src/libraries/System.Diagnostics.Process/src/System.Diagnostics.Process.csproj
++++ b/src/libraries/System.Diagnostics.Process/src/System.Diagnostics.Process.csproj
+@@ -1,7 +1,7 @@
+ <Project Sdk="Microsoft.NET.Sdk">
+ 
+   <PropertyGroup>
+-    <TargetFrameworks>$(NetCoreAppCurrent)-windows;$(NetCoreAppCurrent)-freebsd;$(NetCoreAppCurrent)-linux;$(NetCoreAppCurrent)-osx;$(NetCoreAppCurrent)-maccatalyst;$(NetCoreAppCurrent)-ios;$(NetCoreAppCurrent)-tvos;$(NetCoreAppCurrent)</TargetFrameworks>
++    <TargetFrameworks>$(NetCoreAppCurrent)-windows;$(NetCoreAppCurrent)-freebsd;$(NetCoreAppCurrent)-linux;$(NetCoreAppCurrent)-osx;$(NetCoreAppCurrent)-maccatalyst;$(NetCoreAppCurrent)-ios;$(NetCoreAppCurrent)-tvos;$(NetCoreAppCurrent)-libnx;$(NetCoreAppCurrent)</TargetFrameworks>
+     <DefineConstants>$(DefineConstants);FEATURE_REGISTRY</DefineConstants>
+     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+     <UseCompilerGeneratedDocXmlFile>false</UseCompilerGeneratedDocXmlFile>
+@@ -11,7 +11,8 @@
+   <PropertyGroup>
+     <TargetPlatformIdentifier>$([MSBuild]::GetTargetPlatformIdentifier('$(TargetFramework)'))</TargetPlatformIdentifier>
+     <GeneratePlatformNotSupportedAssemblyMessage Condition="'$(TargetPlatformIdentifier)' == ''">SR.Process_PlatformNotSupported</GeneratePlatformNotSupportedAssemblyMessage>
+-    <IsiOSLike Condition="'$(TargetPlatformIdentifier)' == 'maccatalyst' or '$(TargetPlatformIdentifier)' == 'ios' or '$(TargetPlatformIdentifier)' == 'tvos'">true</IsiOSLike>
++    <IsiOSLike Condition="'$(TargetPlatformIdentifier)' == 'maccatalyst' or '$(TargetPlatformIdentifier)' == 'ios' or '$(TargetPlatformIdentifier)' == 'tvos' or '$(TargetPlatformIdentifier)' == 'libnx'">true</IsiOSLike>
++    <DefineConstants Condition="'$(TargetPlatformIdentifier)' == 'libnx'">$(DefineConstants);TARGET_LIBNX</DefineConstants>
+   </PropertyGroup>
+ 
+   <ItemGroup Condition="'$(TargetPlatformIdentifier)' != ''">
+@@ -351,7 +352,7 @@
+     <Compile Include="System\Diagnostics\ProcessStartInfo.Win32.cs" />
+   </ItemGroup>
+ 
+-  <ItemGroup Condition="'$(TargetPlatformIdentifier)' != '' and '$(TargetPlatformIdentifier)' != 'ios' and '$(TargetPlatformIdentifier)' != 'tvos'">
++  <ItemGroup Condition="'$(TargetPlatformIdentifier)' != '' and '$(TargetPlatformIdentifier)' != 'ios' and '$(TargetPlatformIdentifier)' != 'tvos' and '$(TargetPlatformIdentifier)' != 'libnx'">
+     <Compile Include="System\Diagnostics\Process.NonUap.cs" />
+   </ItemGroup>
+ 
+@@ -375,6 +376,12 @@
+     <Compile Include="System\Diagnostics\ProcessThread.iOS.cs" />
+   </ItemGroup>
+ 
++  <ItemGroup Condition="'$(TargetPlatformIdentifier)' == 'libnx'">
++    <Compile Include="System\Diagnostics\Process.iOS.cs" />
++    <Compile Include="System\Diagnostics\ProcessManager.Libnx.cs" />
++    <Compile Include="System\Diagnostics\ProcessThread.iOS.cs" />
++  </ItemGroup>
++
+   <ItemGroup>
+     <ProjectReference Include="$(LibrariesProjectRoot)Microsoft.Win32.Primitives\src\Microsoft.Win32.Primitives.csproj" />
+     <ProjectReference Include="$(LibrariesProjectRoot)Microsoft.Win32.Registry\src\Microsoft.Win32.Registry.csproj" />
+diff --git a/src/libraries/System.Diagnostics.Process/src/System/Diagnostics/Process.Unix.cs b/src/libraries/System.Diagnostics.Process/src/System/Diagnostics/Process.Unix.cs
+index 2dde9eb778cdc9daa24746a0691656fdcba05de6..d80484e34c95d920b4d2453c1f54a80167ec0585 100644
+--- a/src/libraries/System.Diagnostics.Process/src/System/Diagnostics/Process.Unix.cs
++++ b/src/libraries/System.Diagnostics.Process/src/System/Diagnostics/Process.Unix.cs
+@@ -371,6 +371,20 @@ private bool StartCore(ProcessStartInfo startInfo)
+                 throw new PlatformNotSupportedException();
+             }
+ 
++#if TARGET_LIBNX
++            if (NoOtherPrograms)
++            {
++                // An address or a document opens nothing, and Start says so by returning null.
++                if (startInfo.UseShellExecute)
++                {
++                    return false;
++                }
++                // A program is missing, as on any system that does not have it.
++                Interop.ErrorInfo missing = new Interop.ErrorInfo(Interop.Error.ENOENT);
++                throw CreateExceptionForErrorStartingProcess(missing.GetErrorMessage(), missing.RawErrno, startInfo.FileName, startInfo.WorkingDirectory);
++            }
++#endif
++
+             EnsureInitialized();
+ 
+             string? filename;
+@@ -1129,6 +1143,10 @@ public string ProcessName
+             }
+         }
+ 
++#if TARGET_LIBNX
++        private static bool NoOtherPrograms => true;
++#endif
++
+         private static bool PlatformDoesNotSupportProcessStartAndKill
+             => (OperatingSystem.IsIOS() && !OperatingSystem.IsMacCatalyst()) || OperatingSystem.IsTvOS();
+     }
+diff --git a/src/libraries/System.Diagnostics.Process/src/System/Diagnostics/Process.iOS.cs b/src/libraries/System.Diagnostics.Process/src/System/Diagnostics/Process.iOS.cs
+index b94531f135685a763bb035c2bf241cbe739e0242..6342c325525b677a141861688d7c7a6025acaecb 100644
+--- a/src/libraries/System.Diagnostics.Process/src/System/Diagnostics/Process.iOS.cs
++++ b/src/libraries/System.Diagnostics.Process/src/System/Diagnostics/Process.iOS.cs
+@@ -27,7 +27,11 @@ public void Kill(bool entireProcessTree)
+         [SupportedOSPlatform("maccatalyst")]
+         public static Process[] GetProcessesByName(string? processName, string machineName)
+         {
++#if TARGET_LIBNX
++            return Array.ConvertAll(ProcessManager.GetProcessInfos(processName, machineName), info => new Process(machineName, isRemoteMachine: false, info.ProcessId, info));
++#else
+             throw new PlatformNotSupportedException();
++#endif
+         }
+ 
+         /// <summary>Gets the amount of time the process has spent running code inside the operating system core.</summary>
+diff --git a/src/libraries/System.Diagnostics.Process/src/System/Diagnostics/ProcessManager.Libnx.cs b/src/libraries/System.Diagnostics.Process/src/System/Diagnostics/ProcessManager.Libnx.cs
+new file mode 100644
+index 0000000000000000000000000000000000000000..9f7f3f85837f4fe2c85a61fc73090a0cdfc98739
+--- /dev/null
++++ b/src/libraries/System.Diagnostics.Process/src/System/Diagnostics/ProcessManager.Libnx.cs
+@@ -0,0 +1,54 @@
++// Licensed to the .NET Foundation under one or more agreements.
++// The .NET Foundation licenses this file to you under the MIT license.
++
++using System.IO;
++
++namespace System.Diagnostics
++{
++    /// <summary>The only process that can be seen is this one.</summary>
++    internal static partial class ProcessManager
++    {
++        /// <summary>Gets the IDs of all processes on the current machine.</summary>
++        public static int[] GetProcessIds() => [Environment.ProcessId];
++
++        /// <summary>Gets process infos for each process on the specified machine.</summary>
++        /// <param name="processNameFilter">Optional process name to use as an inclusion filter.</param>
++        /// <param name="machineName">The target machine.</param>
++        /// <returns>An array of process infos, one per found process.</returns>
++        public static ProcessInfo[] GetProcessInfos(string? processNameFilter, string machineName)
++        {
++            ThrowIfRemoteMachine(machineName);
++            ProcessInfo info = CreateProcessInfo(Environment.ProcessId)!;
++            return string.IsNullOrEmpty(processNameFilter) || string.Equals(processNameFilter, info.ProcessName, StringComparison.OrdinalIgnoreCase) ? [info] : [];
++        }
++
++        /// <summary>Gets an array of module infos for the specified process.</summary>
++        /// <param name="processId">The ID of the process whose modules should be enumerated.</param>
++        /// <returns>The array of modules.</returns>
++        internal static ProcessModuleCollection GetModules(int processId)
++        {
++            return new ProcessModuleCollection(0);
++        }
++
++        private static ProcessInfo? CreateProcessInfo(int pid)
++        {
++            if (pid != Environment.ProcessId)
++            {
++                return null;
++            }
++
++            // What the garbage collector holds: the part of the memory that a collection can give back.
++            long memory = GC.GetGCMemoryInfo().TotalCommittedBytes;
++            return new ProcessInfo
++            {
++                ProcessId = pid,
++                ProcessName = Path.GetFileNameWithoutExtension(Environment.ProcessPath) ?? string.Empty,
++                PrivateBytes = memory,
++                VirtualBytes = memory,
++                VirtualBytesPeak = memory,
++                WorkingSet = memory,
++                WorkingSetPeak = memory,
++            };
++        }
++    }
++}
+diff --git a/src/libraries/System.IO.FileSystem.Watcher/src/System.IO.FileSystem.Watcher.csproj b/src/libraries/System.IO.FileSystem.Watcher/src/System.IO.FileSystem.Watcher.csproj
+index 438efa515b39646cd23837110a817de3105efc4e..78dd9782339aa80457a9e1b58425cea6ca030b82 100644
+--- a/src/libraries/System.IO.FileSystem.Watcher/src/System.IO.FileSystem.Watcher.csproj
++++ b/src/libraries/System.IO.FileSystem.Watcher/src/System.IO.FileSystem.Watcher.csproj
+@@ -1,7 +1,7 @@
+ ﻿<Project Sdk="Microsoft.NET.Sdk">
+ 
+   <PropertyGroup>
+-    <TargetFrameworks>$(NetCoreAppCurrent)-windows;$(NetCoreAppCurrent)-linux;$(NetCoreAppCurrent)-osx;$(NetCoreAppCurrent)-maccatalyst;$(NetCoreAppCurrent)-freebsd;$(NetCoreAppCurrent)</TargetFrameworks>
++    <TargetFrameworks>$(NetCoreAppCurrent)-windows;$(NetCoreAppCurrent)-linux;$(NetCoreAppCurrent)-osx;$(NetCoreAppCurrent)-maccatalyst;$(NetCoreAppCurrent)-freebsd;$(NetCoreAppCurrent)-libnx;$(NetCoreAppCurrent)</TargetFrameworks>
+     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+     <UseCompilerGeneratedDocXmlFile>false</UseCompilerGeneratedDocXmlFile>
+   </PropertyGroup>
+@@ -77,6 +77,10 @@
+              Link="Common\Interop\Unix\Interop.PathConf.cs" />
+   </ItemGroup>
+ 
++  <ItemGroup Condition="'$(TargetPlatformIdentifier)' == 'libnx'">
++    <Compile Include="System\IO\FileSystemWatcher.Libnx.cs" />
++  </ItemGroup>
++
+   <ItemGroup Condition="'$(TargetPlatformIdentifier)' == 'linux' or '$(TargetPlatformIdentifier)' == 'freebsd'">
+     <Compile Include="System\IO\FileSystemWatcher.Linux.cs" />
+     <Compile Include="$(CommonPath)Interop\Linux\System.Native\Interop.INotify.cs"
+diff --git a/src/libraries/System.IO.FileSystem.Watcher/src/System/IO/FileSystemWatcher.Libnx.cs b/src/libraries/System.IO.FileSystem.Watcher/src/System/IO/FileSystemWatcher.Libnx.cs
+new file mode 100644
+index 0000000000000000000000000000000000000000..847f7e12dced26b4d2e4fee8d3c61f7f60cf707d
+--- /dev/null
++++ b/src/libraries/System.IO.FileSystem.Watcher/src/System/IO/FileSystemWatcher.Libnx.cs
+@@ -0,0 +1,15 @@
++// Licensed to the .NET Foundation under one or more agreements.
++// The .NET Foundation licenses this file to you under the MIT license.
++
++namespace System.IO
++{
++    /// <summary>Nothing else changes files while a program runs: a watcher can be made and started, and never has anything to tell.</summary>
++    public partial class FileSystemWatcher
++    {
++        private void StartRaisingEvents() => _enabled = true;
++
++        private void StopRaisingEvents() => _enabled = false;
++
++        private static void FinalizeDispose() { }
++    }
++}
+diff --git a/src/libraries/System.Linq/src/System/Linq/OfType.SpeedOpt.cs b/src/libraries/System.Linq/src/System/Linq/OfType.SpeedOpt.cs
+index 26d3a316a410db1e4b235a6e9eb762d8267cce0a..20a75dc496dbdda3f1985959e2896093c827208a 100644
+--- a/src/libraries/System.Linq/src/System/Linq/OfType.SpeedOpt.cs
++++ b/src/libraries/System.Linq/src/System/Linq/OfType.SpeedOpt.cs
+@@ -5,6 +5,7 @@
+ using System.Collections.Generic;
+ using System.Diagnostics;
+ using System.Runtime.CompilerServices;
++using System.Runtime.InteropServices;
+ 
+ namespace System.Linq
+ {
+@@ -69,8 +70,81 @@ public override List<TResult> ToList()
+                 return result;
+             }
+ 
++            private sealed class RawData
++            {
++                public nint Data;
++            }
++
++            // The address of the type of an object is right before its first field.
++            [MethodImpl(MethodImplOptions.AggressiveInlining)]
++            private static nint TypeOf(object item) => Unsafe.Subtract(ref Unsafe.As<RawData>(item).Data, 1);
++
++            [MethodImpl(MethodImplOptions.AggressiveInlining)]
++            private static int Place(nint type) => (int)((type >> 4) ^ (type >> 9)) & 31;
++
++            [MethodImpl(MethodImplOptions.AggressiveInlining)]
++            private static bool IsOther(object item, Span<nint> others)
++            {
++                nint type = TypeOf(item);
++                return others[Place(type)] == type;
++            }
++
++            private static void Remember(object item, Span<nint> others)
++            {
++                nint type = TypeOf(item);
++                others[Place(type)] = type;
++            }
++
+             public override TResult? TryGetFirst(out bool found)
+             {
++                // Often asked again and again of a long list with a few dozen types: whether an object of a given type is a TResult is only
++                // looked up the first time. An object may answer for itself about an interface, never about a class.
++                if (!typeof(TResult).IsValueType && !typeof(TResult).IsInterface)
++                {
++                    Span<nint> others = stackalloc nint[32];
++                    others.Clear();
++                    if (_source is IReadOnlyList<object> && _source.GetType() is { IsGenericType: true } type && type.GetGenericTypeDefinition() == typeof(List<>))
++                    {
++                        // A list of any class has the same layout as a list of objects, and nothing here writes to it.
++                        foreach (object? item in CollectionsMarshal.AsSpan(Unsafe.As<List<object?>>(_source)))
++                        {
++                            if (item is null || IsOther(item, others))
++                            {
++                                continue;
++                            }
++
++                            if (item is TResult castItem)
++                            {
++                                found = true;
++                                return castItem;
++                            }
++
++                            Remember(item, others);
++                        }
++                    }
++                    else
++                    {
++                        foreach (object? item in _source)
++                        {
++                            if (item is null || IsOther(item, others))
++                            {
++                                continue;
++                            }
++
++                            if (item is TResult castItem)
++                            {
++                                found = true;
++                                return castItem;
++                            }
++
++                            Remember(item, others);
++                        }
++                    }
++
++                    found = false;
++                    return default;
++                }
++
+                 foreach (object? item in _source)
+                 {
+                     if (item is TResult castItem)
+diff --git a/src/libraries/System.Net.Security/src/System.Net.Security.csproj b/src/libraries/System.Net.Security/src/System.Net.Security.csproj
+index b1868e6f7bd4916e68a012683ffdfa6c91f3370f..abe380c5f6a6fe7992e15cd8ce555aaebdd7bdb6 100644
+--- a/src/libraries/System.Net.Security/src/System.Net.Security.csproj
++++ b/src/libraries/System.Net.Security/src/System.Net.Security.csproj
+@@ -20,6 +20,7 @@
+     <UseAppleCrypto Condition="'$(TargetPlatformIdentifier)' == 'osx' or '$(TargetPlatformIdentifier)' == 'ios' or '$(TargetPlatformIdentifier)' == 'tvos'">true</UseAppleCrypto>
+     <UseManagedNtlm Condition="'$(TargetPlatformIdentifier)' == 'android' or '$(TargetPlatformIdentifier)' == 'tvos'">true</UseManagedNtlm>
+     <DefineConstants Condition="'$(UseAndroidCrypto)' == 'true' or '$(UseAppleCrypto)' == 'true' or '$(TargetPlatformIdentifier)' == 'libnx'">$(DefineConstants);SYSNETSECURITY_NO_OPENSSL</DefineConstants>
++    <DefineConstants Condition="'$(TargetPlatformIdentifier)' == 'libnx'">$(DefineConstants);TARGET_LIBNX</DefineConstants>
+     <GenAPIExcludeApiList>ReferenceAssemblyExclusions.txt</GenAPIExcludeApiList>
+   </PropertyGroup>
+ 
+@@ -329,11 +330,19 @@
+              Link="Common\System\Security\Cryptography\CryptoPool.cs" />
+   </ItemGroup>
+ 
+-  <ItemGroup Condition="'$(TargetPlatformIdentifier)' != '' and '$(TargetPlatformIdentifier)' != 'windows' and '$(UseAndroidCrypto)' != 'true' and '$(UseAppleCrypto)' != 'true'">
++  <ItemGroup Condition="'$(TargetPlatformIdentifier)' == 'libnx'">
++    <Compile Include="System\Net\CertificateValidationPal.Libnx.cs" />
++    <Compile Include="System\Net\Security\SslStreamPal.Libnx.cs" />
++  </ItemGroup>
++
++  <ItemGroup Condition="'$(TargetPlatformIdentifier)' != '' and '$(TargetPlatformIdentifier)' != 'windows' and '$(UseAndroidCrypto)' != 'true' and '$(UseAppleCrypto)' != 'true' and '$(TargetPlatformIdentifier)' != 'libnx'">
+     <Compile Include="System\Net\CertificateValidationPal.Unix.cs" />
+-    <Compile Include="System\Net\Security\CipherSuitesPolicyPal.Linux.cs" />
+     <Compile Include="System\Net\Security\SslStreamPal.Unix.cs" />
+     <Compile Include="System\Net\Security\SslConnectionInfo.Linux.cs" />
++  </ItemGroup>
++
++  <ItemGroup Condition="'$(TargetPlatformIdentifier)' != '' and '$(TargetPlatformIdentifier)' != 'windows' and '$(UseAndroidCrypto)' != 'true' and '$(UseAppleCrypto)' != 'true'">
++    <Compile Include="System\Net\Security\CipherSuitesPolicyPal.Linux.cs" />
+     <Compile Include="System\Net\Security\SslStreamCertificateContext.Linux.cs" />
+     <Compile Include="System\Net\Security\StreamSizes.Unix.cs" />
+     <Compile Include="$(CommonPath)System\Net\Http\X509ResourceClient.cs"
+diff --git a/src/libraries/System.Net.Security/src/System/Net/CertificateValidationPal.Libnx.cs b/src/libraries/System.Net.Security/src/System/Net/CertificateValidationPal.Libnx.cs
+new file mode 100644
+index 0000000000000000000000000000000000000000..34bfc03653a2484094034974b9e638e36cfff789
+--- /dev/null
++++ b/src/libraries/System.Net.Security/src/System/Net/CertificateValidationPal.Libnx.cs
+@@ -0,0 +1,24 @@
++// Licensed to the .NET Foundation under one or more agreements.
++// The .NET Foundation licenses this file to you under the MIT license.
++
++using System.Net.Security;
++using System.Security.Cryptography.X509Certificates;
++
++namespace System.Net
++{
++    // There are no certificates in .NET on this system: the native layer keeps those of the other side for itself, see SslStreamPal.Libnx.cs.
++    internal static partial class CertificateValidationPal
++    {
++        internal static SslPolicyErrors VerifyCertificateProperties(SafeDeleteContext? _1, X509Chain _2, X509Certificate2 _3, bool _4, bool _5, string? _6) => SslPolicyErrors.RemoteCertificateNotAvailable;
++
++        private static X509Certificate2? GetRemoteCertificate(SafeDeleteContext? securityContext, bool retrieveChainCertificates, ref X509Chain? chain, X509ChainPolicy? chainPolicy) => null;
++
++        internal static bool IsLocalCertificateUsed(SafeFreeCredentials? _1, SafeDeleteContext? _2) => false;
++
++        internal static string[] GetRequestCertificateAuthorities(SafeDeleteContext _) => Array.Empty<string>();
++
++        private static X509Store OpenStore(StoreLocation storeLocation) => throw new PlatformNotSupportedException(storeLocation.ToString());
++
++        static partial void CheckSupportsStore(StoreLocation storeLocation, ref bool hasSupport) => hasSupport = false;
++    }
++}
+diff --git a/src/libraries/System.Net.Security/src/System/Net/Security/SslStream.Protocol.cs b/src/libraries/System.Net.Security/src/System/Net/Security/SslStream.Protocol.cs
+index 0b811b6a8b2516d2d6a98eb3e4d112c342368c93..05765fbf940ad9608ad1b01298526cb40a70d24e 100644
+--- a/src/libraries/System.Net.Security/src/System/Net/Security/SslStream.Protocol.cs
++++ b/src/libraries/System.Net.Security/src/System/Net/Security/SslStream.Protocol.cs
+@@ -71,8 +71,10 @@ internal static bool DisableTlsResume
+         private int _trailerSize = 16;
+         private int _maxDataSize = 16354;
+ 
++#if !TARGET_LIBNX
+         private static readonly Oid s_serverAuthOid = new Oid("1.3.6.1.5.5.7.3.1", "1.3.6.1.5.5.7.3.1");
+         private static readonly Oid s_clientAuthOid = new Oid("1.3.6.1.5.5.7.3.2", "1.3.6.1.5.5.7.3.2");
++#endif
+ 
+         //
+         // Protocol properties
+@@ -1045,6 +1047,13 @@ internal bool VerifyRemoteCertificate(RemoteCertificateValidationCallback? remot
+ 
+             // We don't catch exceptions in this method, so it's safe for "accepted" be initialized with true.
+             bool success = false;
++
++#if TARGET_LIBNX
++            // The chain and the name were checked with the handshake. There is no certificate to show to a callback, only what is wrong.
++            sslPolicyErrors = SslStreamPal.GetRemoteErrors(_securityContext, _sslAuthenticationOptions.CheckCertName);
++            success = remoteCertValidationCallback != null ? remoteCertValidationCallback(this, null, null, sslPolicyErrors) : sslPolicyErrors == SslPolicyErrors.None;
++            return success;
++#else
+             X509Chain? chain = null;
+ 
+             // We need to note the number of certs in ExtraStore that were
+@@ -1187,6 +1196,7 @@ internal bool VerifyRemoteCertificate(RemoteCertificateValidationCallback? remot
+             }
+ 
+             return success;
++#endif
+         }
+ 
+         private void CreateFatalHandshakeAlertToken(SslPolicyErrors sslPolicyErrors, X509Chain chain, ref ProtocolToken alertToken)
+diff --git a/src/libraries/System.Net.Security/src/System/Net/Security/SslStreamPal.Libnx.cs b/src/libraries/System.Net.Security/src/System/Net/Security/SslStreamPal.Libnx.cs
+new file mode 100644
+index 0000000000000000000000000000000000000000..2fe2a7a95032d8622e686ff769b152c8d40a1013
+--- /dev/null
++++ b/src/libraries/System.Net.Security/src/System/Net/Security/SslStreamPal.Libnx.cs
+@@ -0,0 +1,197 @@
++// Licensed to the .NET Foundation under one or more agreements.
++// The .NET Foundation licenses this file to you under the MIT license.
++
++using System.Diagnostics;
++using System.IO;
++using System.Runtime.InteropServices;
++using System.Security.Authentication;
++using System.Security.Authentication.ExtendedProtection;
++using System.Text;
++
++namespace System.Net.Security
++{
++    /// <summary>A connection of the native layer of the application (host/tls.c): it holds no socket, only what goes in and out.</summary>
++    internal sealed unsafe partial class SafeHorizonSslContext : SafeDeleteSslContext
++    {
++        // Reading and writing may come from two threads, and the native side is one state.
++        internal readonly object Gate = new object();
++
++        internal SafeHorizonSslContext(string host, string? protocols) : base(Open(host, protocols)) { }
++
++        private static IntPtr Open(string host, string? protocols)
++        {
++            fixed (byte* name = Encoding.UTF8.GetBytes(host + '\0'), wanted = protocols == null ? null : Encoding.UTF8.GetBytes(protocols + '\0'))
++            {
++                IntPtr handle = CelesteTlsOpen(name, wanted);
++                return handle != IntPtr.Zero ? handle : throw new AuthenticationException(SR.net_auth_SSPI);
++            }
++        }
++
++        protected override bool ReleaseHandle()
++        {
++            CelesteTlsClose(handle);
++            SetHandle(IntPtr.Zero);
++            return true;
++        }
++
++        [LibraryImport("__Internal")] private static partial IntPtr CelesteTlsOpen(byte* host, byte* protocols);
++        [LibraryImport("__Internal")] private static partial void CelesteTlsClose(IntPtr context);
++        [LibraryImport("__Internal")] internal static partial int CelesteTlsHandshake(SafeHorizonSslContext context, byte* data, int size);
++        [LibraryImport("__Internal")] internal static partial int CelesteTlsWrong(SafeHorizonSslContext context);
++        [LibraryImport("__Internal")] internal static partial int CelesteTlsTake(SafeHorizonSslContext context, byte* data, int size);
++        [LibraryImport("__Internal")] internal static partial int CelesteTlsWrite(SafeHorizonSslContext context, byte* data, int size);
++        [LibraryImport("__Internal")] internal static partial int CelesteTlsRead(SafeHorizonSslContext context, byte* data, int size, byte* result, int room, int* ended);
++        [LibraryImport("__Internal")] internal static partial void CelesteTlsEnd(SafeHorizonSslContext context);
++        [LibraryImport("__Internal")] internal static partial int CelesteTlsAbout(SafeHorizonSslContext context, byte* protocol, int size);
++        [LibraryImport("__Internal")] internal static partial void CelesteTlsReason(int error, byte* text, int size);
++    }
++
++    /// <summary>
++    /// TLS for clients. The system has no certificates for .NET: the native layer checks the chain and the name itself,
++    /// and <see cref="SslStream.VerifyRemoteCertificate"/> asks here what it found.
++    /// </summary>
++    internal static unsafe class SslStreamPal
++    {
++        internal const bool StartMutualAuthAsAnonymous = false;
++        internal const bool CanEncryptEmptyMessage = false;
++        internal const bool CanGenerateCustomAlerts = false;
++
++        public static Exception GetException(SecurityStatusPal status) => status.Exception ?? new AuthenticationException(SR.net_auth_SSPI);
++
++        public static void VerifyPackageInfo() { }
++
++#pragma warning disable IDE0060
++        public static SecurityStatusPal SelectApplicationProtocol(SafeFreeCredentials? credentialsHandle, SafeDeleteSslContext? context, SslAuthenticationOptions sslAuthenticationOptions, ReadOnlySpan<byte> clientProtocols) =>
++            throw new PlatformNotSupportedException(nameof(SelectApplicationProtocol));
++
++        public static ProtocolToken AcceptSecurityContext(ref SafeFreeCredentials? credential, ref SafeDeleteSslContext? context, ReadOnlySpan<byte> inputBuffer, out int consumed, SslAuthenticationOptions sslAuthenticationOptions) =>
++            throw new PlatformNotSupportedException(nameof(AcceptSecurityContext));
++
++        public static ProtocolToken Renegotiate(ref SafeFreeCredentials? credentialsHandle, ref SafeDeleteSslContext context, SslAuthenticationOptions sslAuthenticationOptions) =>
++            throw new PlatformNotSupportedException(nameof(Renegotiate));
++
++        public static SafeFreeCredentials? AcquireCredentialsHandle(SslAuthenticationOptions options, bool newCredentialsRequested) => null;
++
++        // The connection goes on without a certificate of the client.
++        public static bool TryUpdateClintCertificate(SafeFreeCredentials? credentials, SafeDeleteSslContext? context, SslAuthenticationOptions sslAuthenticationOptions) => false;
++
++        public static ChannelBinding? QueryContextChannelBinding(SafeDeleteSslContext securityContext, ChannelBindingKind attribute) => null;
++
++        public static void QueryContextStreamSizes(SafeDeleteContext? securityContext, out StreamSizes streamSizes) => streamSizes = StreamSizes.Default;
++
++        public static SecurityStatusPal ApplyAlertToken(SafeDeleteContext? securityContext, TlsAlertType alertType, TlsAlertMessage alertMessage) => new SecurityStatusPal(SecurityStatusPalErrorCode.OK);
++#pragma warning restore IDE0060
++
++        public static ProtocolToken InitializeSecurityContext(ref SafeFreeCredentials? credential, ref SafeDeleteSslContext? context, string? targetName, ReadOnlySpan<byte> inputBuffer, out int consumed, SslAuthenticationOptions sslAuthenticationOptions)
++        {
++            ProtocolToken token = default;
++            token.RentBuffer = true;
++            consumed = 0;
++            try
++            {
++                if (context == null || context.IsInvalid)
++                {
++                    SslProtocols allowed = sslAuthenticationOptions.EnabledSslProtocols;
++                    if (allowed != SslProtocols.None && (allowed & SslProtocols.Tls12) == 0) throw new PlatformNotSupportedException(allowed.ToString());
++                    string? protocols = sslAuthenticationOptions.ApplicationProtocols is { Count: > 0 } wanted ? string.Join('\n', wanted) : null;
++                    context = new SafeHorizonSslContext(TargetHostNameHelper.NormalizeHostName(sslAuthenticationOptions.TargetHost), protocols);
++                }
++
++                var tls = (SafeHorizonSslContext)context;
++                int state;
++                lock (tls.Gate)
++                {
++                    fixed (byte* data = inputBuffer) state = SafeHorizonSslContext.CelesteTlsHandshake(tls, data, inputBuffer.Length);
++                    Take(tls, ref token); // Also when it is refused: the other side is told why
++                }
++                consumed = inputBuffer.Length;
++                token.Status = state < 0 ? Failed(state) : new SecurityStatusPal(state == 1 ? SecurityStatusPalErrorCode.OK : SecurityStatusPalErrorCode.ContinueNeeded);
++            }
++            catch (Exception e)
++            {
++                token.Status = new SecurityStatusPal(SecurityStatusPalErrorCode.InternalError, e);
++            }
++            return token;
++        }
++
++        public static ProtocolToken EncryptMessage(SafeDeleteSslContext securityContext, ReadOnlyMemory<byte> input, int headerSize, int trailerSize)
++        {
++            _ = headerSize; _ = trailerSize;
++            var tls = (SafeHorizonSslContext)securityContext;
++            ProtocolToken token = default;
++            token.RentBuffer = true;
++            lock (tls.Gate)
++            {
++                int done;
++                fixed (byte* data = input.Span) done = SafeHorizonSslContext.CelesteTlsWrite(tls, data, input.Length);
++                Take(tls, ref token);
++                token.Status = done < 0 ? Failed(done) : new SecurityStatusPal(SecurityStatusPalErrorCode.OK);
++            }
++            return token;
++        }
++
++        public static SecurityStatusPal DecryptMessage(SafeDeleteSslContext securityContext, Span<byte> buffer, out int offset, out int count)
++        {
++            var tls = (SafeHorizonSslContext)securityContext;
++            int done, ended;
++            lock (tls.Gate)
++            {
++                fixed (byte* data = buffer) done = SafeHorizonSslContext.CelesteTlsRead(tls, data, buffer.Length, data, buffer.Length, &ended);
++            }
++            offset = 0;
++            count = Math.Max(done, 0);
++            return done < 0 ? Failed(done) : new SecurityStatusPal(ended != 0 && done == 0 ? SecurityStatusPalErrorCode.ContextExpired : SecurityStatusPalErrorCode.OK);
++        }
++
++        public static SecurityStatusPal ApplyShutdownToken(SafeDeleteSslContext context)
++        {
++            var tls = (SafeHorizonSslContext)context;
++            lock (tls.Gate) SafeHorizonSslContext.CelesteTlsEnd(tls);
++            return new SecurityStatusPal(SecurityStatusPalErrorCode.OK);
++        }
++
++        public static void QueryContextConnectionInfo(SafeDeleteSslContext securityContext, ref SslConnectionInfo connectionInfo)
++        {
++            Span<byte> protocol = stackalloc byte[256];
++            int cipher;
++            fixed (byte* text = protocol) cipher = SafeHorizonSslContext.CelesteTlsAbout((SafeHorizonSslContext)securityContext, text, protocol.Length);
++            connectionInfo.Update((TlsCipherSuite)cipher, protocol.Slice(0, protocol.IndexOf((byte)0)));
++        }
++
++        /// <summary>What is wrong with the other side, for those who decide. No answer is a refusal.</summary>
++        internal static SslPolicyErrors GetRemoteErrors(SafeDeleteSslContext? context, bool checkName)
++        {
++            if (context is not SafeHorizonSslContext tls || tls.IsInvalid) return SslPolicyErrors.RemoteCertificateNotAvailable;
++            int wrong = SafeHorizonSslContext.CelesteTlsWrong(tls);
++            return
++                ((wrong & 1) != 0 ? SslPolicyErrors.RemoteCertificateChainErrors : 0) |
++                ((wrong & 2) != 0 && checkName ? SslPolicyErrors.RemoteCertificateNameMismatch : 0) |
++                ((wrong & 4) != 0 ? SslPolicyErrors.RemoteCertificateNotAvailable : 0);
++        }
++
++        private static void Take(SafeHorizonSslContext tls, ref ProtocolToken token)
++        {
++            int size = SafeHorizonSslContext.CelesteTlsTake(tls, null, 0);
++            if (size == 0) return;
++            token.EnsureAvailableSpace(size);
++            fixed (byte* data = token.AvailableSpan) token.Size += SafeHorizonSslContext.CelesteTlsTake(tls, data, size);
++        }
++
++        private static SecurityStatusPal Failed(int error)
++        {
++            Span<byte> why = stackalloc byte[256];
++            fixed (byte* text = why) SafeHorizonSslContext.CelesteTlsReason(error, text, why.Length);
++            return new SecurityStatusPal(SecurityStatusPalErrorCode.InternalError, new IOException(Encoding.UTF8.GetString(why.Slice(0, why.IndexOf((byte)0))), error));
++        }
++    }
++
++    internal partial struct SslConnectionInfo
++    {
++        internal void Update(TlsCipherSuite cipher, ReadOnlySpan<byte> protocol)
++        {
++            Protocol = (int)SslProtocols.Tls12;
++            ApplicationProtocol = protocol.SequenceEqual(s_http1) ? s_http1 : protocol.SequenceEqual(s_http2) ? s_http2 : protocol.Length > 0 ? protocol.ToArray() : null;
++            MapCipherSuite(cipher);
++        }
++    }
++}
+diff --git a/src/libraries/System.Net.Sockets/src/System/Net/Sockets/SocketAsyncContext.Unix.cs b/src/libraries/System.Net.Sockets/src/System/Net/Sockets/SocketAsyncContext.Unix.cs
+index cb63616443ead13e0aa0bbd876303204e5d8f843..f150aacebad7b361ee11a74ed3b0dd5947a9f9f0 100644
+--- a/src/libraries/System.Net.Sockets/src/System/Net/Sockets/SocketAsyncContext.Unix.cs
++++ b/src/libraries/System.Net.Sockets/src/System/Net/Sockets/SocketAsyncContext.Unix.cs
+@@ -887,6 +887,9 @@ public bool StartAsyncOperation(SocketAsyncContext context, TOperation operation
+ 
+                                 _tail = operation;
+                                 Trace(context, $"Leave, enqueued {IdOf(operation)}");
++#if TARGET_LIBNX
++                                SocketAsyncEngine.Ring();
++#endif
+ 
+                                 // Now that the object is enqueued, hook up cancellation.
+                                 // Note that it's possible the call to register itself could
+diff --git a/src/libraries/System.Net.Sockets/src/System/Net/Sockets/SocketAsyncEngine.Libnx.cs b/src/libraries/System.Net.Sockets/src/System/Net/Sockets/SocketAsyncEngine.Libnx.cs
+index cf459d2eed3fbc52ae03867681cf9f053e282cef..49bf7b5d2dc7e812fc7cfe96d0e4e92b776c47f6 100644
+--- a/src/libraries/System.Net.Sockets/src/System/Net/Sockets/SocketAsyncEngine.Libnx.cs
++++ b/src/libraries/System.Net.Sockets/src/System/Net/Sockets/SocketAsyncEngine.Libnx.cs
+@@ -10,7 +10,7 @@
+ 
+ namespace System.Net.Sockets
+ {
+-    internal sealed unsafe class SocketAsyncEngine : IThreadPoolWorkItem
++    internal sealed unsafe partial class SocketAsyncEngine : IThreadPoolWorkItem
+     {
+         private const int EventBufferCount =
+ #if DEBUG
+@@ -62,6 +62,27 @@ private static SocketAsyncEngine[] CreateEngines()
+ 
+         private readonly Interop.Sys.SocketEvent* _buffer;
+ 
++        // Ends the wait of the event thread when an operation is queued: without it, the answer to each small read waited up to 50 ms.
++        private int _bell = CreateSocketBell();
++        private int _rung;
++
++        [LibraryImport(Interop.Libraries.SystemNative, EntryPoint = "SystemNative_CreateSocketBell")]
++        private static partial int CreateSocketBell();
++        [LibraryImport(Interop.Libraries.SystemNative, EntryPoint = "SystemNative_RingSocketBell")]
++        private static partial void RingSocketBell(int bell);
++        [LibraryImport(Interop.Libraries.SystemNative, EntryPoint = "SystemNative_HushSocketBell")]
++        private static partial void HushSocketBell(int bell);
++
++        /// <summary>An operation was queued. Rings once, however many come before the event thread looks.</summary>
++        internal static void Ring()
++        {
++            foreach (SocketAsyncEngine engine in s_engines)
++            {
++                int bell = engine._bell;
++                if (bell >= 0 && Interlocked.Exchange(ref engine._rung, 1) == 0) RingSocketBell(bell);
++            }
++        }
++
+         //
+         // Maps handle values to SocketAsyncContext instances.
+         //
+@@ -210,9 +231,9 @@ private bool PollAndHandleSocketEvents(SocketEventHandler handler)
+             int eventCount = 0;
+             lock (_handleList)
+             {
+-                events = new Interop.PollEvent[_handleList.Count];
++                events = new Interop.PollEvent[_handleList.Count + 1]; // The last one is the bell
+                 registrations = new SocketAsyncContextWrapper[events.Length];
+-                for (int i = 0; i < events.Length; i++)
++                for (int i = 0; i < _handleList.Count; i++)
+                 {
+                     SocketAsyncContextWrapper registration = _handleToContextMap[_handleList[i]];
+                     bool read = registration.Context.HasPendingReads;
+@@ -232,7 +253,11 @@ private bool PollAndHandleSocketEvents(SocketEventHandler handler)
+                 }
+             }
+ 
+-            if (eventCount == 0)
++            if (_bell >= 0)
++            {
++                events[eventCount] = new Interop.PollEvent { FileDescriptor = _bell, Events = Interop.PollEvents.POLLIN };
++            }
++            else if (eventCount == 0)
+             {
+                 Thread.Sleep(50);
+                 return false;
+@@ -244,7 +269,7 @@ private bool PollAndHandleSocketEvents(SocketEventHandler handler)
+                 // Queueing an operation does not register a new socket. Refresh
+                 // interests after EVERY bounded poll, including a timeout, or
+                 // a later write can be stranded behind a read-only snapshot.
+-                Interop.Error error = Interop.Sys.Poll(eventsPtr, (uint)eventCount, 60, &triggered);
++                Interop.Error error = _bell >= 0 ? Interop.Sys.Poll(eventsPtr, (uint)eventCount + 1, 500, &triggered) : Interop.Sys.Poll(eventsPtr, (uint)eventCount, 60, &triggered);
+                 if (error != Interop.Error.SUCCESS)
+                 {
+                     if (error == Interop.Error.EBADF || error == Interop.Error.EAGAIN || error == Interop.Error.EINTR)
+@@ -253,6 +278,23 @@ private bool PollAndHandleSocketEvents(SocketEventHandler handler)
+                 }
+             }
+ 
++            if (_bell >= 0)
++            {
++                Interop.PollEvents rung = events[eventCount].TriggeredEvents;
++                if (rung != 0 && (rung & Interop.PollEvents.POLLIN) == 0)
++                {
++                    // It is broken, and would end every wait at once: go on without it.
++                    _bell = -1;
++                }
++                else if (rung != 0 || triggered == 0)
++                {
++                    // In this order: what is queued from here on rings again, and what was queued before is in the next snapshot.
++                    // Also when nothing came at all, so that a message that got lost does not keep it silent.
++                    Interlocked.Exchange(ref _rung, 0);
++                    if (rung != 0) HushSocketBell(_bell);
++                }
++            }
++
+             bool enqueuedEvent = false;
+             int populatedEvents = 0;
+             for (int i = 0; i < eventCount; ++i)
+diff --git a/src/libraries/System.Private.CoreLib/src/ILLink/ILLink.Descriptors.LibraryBuild.xml b/src/libraries/System.Private.CoreLib/src/ILLink/ILLink.Descriptors.LibraryBuild.xml
+index 9ea6ada68e8cf6d0732eaad481de1e172fbf3061..f9e125e1706bb77b3659d1b18e11f969e458fe27 100644
+--- a/src/libraries/System.Private.CoreLib/src/ILLink/ILLink.Descriptors.LibraryBuild.xml
++++ b/src/libraries/System.Private.CoreLib/src/ILLink/ILLink.Descriptors.LibraryBuild.xml
+@@ -4,6 +4,10 @@
+       <!-- Internal API used by tests only. -->
+       <method name="GetICUVersion" />
+     </type>
++    <type fullname="System.Collections.Generic.Dictionary`2">
++      <!-- Celeste NX: used by Celeste.Mod.Helpers.SwitchValues via reflection -->
++      <method name="ShareEntries" />
++    </type>
+     <type fullname="System.Diagnostics.StackFrame">
+       <!-- Used by VS4Mac via reflection to symbolize stack traces -->
+       <method name="GetMethodFromNativeIP" />
+diff --git a/src/libraries/System.Private.CoreLib/src/System/Collections/Generic/Dictionary.cs b/src/libraries/System.Private.CoreLib/src/System/Collections/Generic/Dictionary.cs
+index c103bd8fe4304c5224ab9d7f48611d3250150fba..7b66de326ead88bc0c6227eee51f574df9263fe6 100644
+--- a/src/libraries/System.Private.CoreLib/src/System/Collections/Generic/Dictionary.cs
++++ b/src/libraries/System.Private.CoreLib/src/System/Collections/Generic/Dictionary.cs
+@@ -37,6 +37,43 @@ public class Dictionary<TKey, TValue> : IDictionary<TKey, TValue>, IDictionary,
+         private ValueCollection? _values;
+         private const int StartOfFreeList = -3;
+ 
++        // Celeste NX: value of _freeList while _buckets and _entries also belong to other dictionaries.
++        // A table without free places does not use _freeList. Every method that changes the table calls OwnEntries first.
++        private const int SharedEntries = int.MinValue;
++
++        /// <summary>A dictionary with the content of another one, without copying it until one of the two changes.</summary>
++        private static Dictionary<TKey, TValue> ShareEntries(Dictionary<TKey, TValue> source)
++        {
++            if (source._entries == null || source._freeCount != 0)
++            {
++                return new Dictionary<TKey, TValue>(source, source.Comparer);
++            }
++
++            source._freeList = SharedEntries;
++            var result = new Dictionary<TKey, TValue>();
++            result._buckets = source._buckets;
++            result._entries = source._entries;
++#if TARGET_64BIT
++            result._fastModMultiplier = source._fastModMultiplier;
++#endif
++            result._count = source._count;
++            result._comparer = source._comparer;
++            result._freeList = SharedEntries;
++            return result;
++        }
++
++        [MethodImpl(MethodImplOptions.NoInlining)]
++        private void OwnEntries()
++        {
++            int[] buckets = new int[_buckets!.Length];
++            Entry[] entries = new Entry[_entries!.Length];
++            Array.Copy(_buckets, buckets, buckets.Length);
++            Array.Copy(_entries, entries, _count);
++            _buckets = buckets;
++            _entries = entries;
++            _freeList = -1;
++        }
++
+         public Dictionary() : this(0, null) { }
+ 
+         public Dictionary(int capacity) : this(capacity, null) { }
+@@ -282,6 +319,7 @@ public void Clear()
+             int count = _count;
+             if (count > 0)
+             {
++                if (_freeList == SharedEntries) OwnEntries();
+                 Debug.Assert(_buckets != null, "_buckets should be non-null");
+                 Debug.Assert(_entries != null, "_entries should be non-null");
+ 
+@@ -513,6 +551,7 @@ private bool TryInsert(TKey key, TValue value, InsertionBehavior behavior)
+                 ThrowHelper.ThrowArgumentNullException(ExceptionArgument.key);
+             }
+ 
++            if (_freeList == SharedEntries) OwnEntries();
+             if (_buckets == null)
+             {
+                 Initialize(0);
+@@ -874,6 +913,7 @@ public bool Remove(TAlternateKey key, [MaybeNullWhen(false)] out TKey actualKey,
+                 Dictionary<TKey, TValue> dictionary = Dictionary;
+                 IAlternateEqualityComparer<TAlternateKey, TKey> comparer = GetAlternateComparer(dictionary);
+ 
++                if (dictionary._freeList == SharedEntries) dictionary.OwnEntries();
+                 if (dictionary._buckets != null)
+                 {
+                     Debug.Assert(dictionary._entries != null, "entries should be non-null");
+@@ -939,6 +979,13 @@ public bool Remove(TAlternateKey key, [MaybeNullWhen(false)] out TKey actualKey,
+                 return false;
+             }
+ 
++            /// <summary>For those who receive a reference to a value and may write there.</summary>
++            internal ref TValue FindValueToChange(TAlternateKey key)
++            {
++                if (Dictionary._freeList == SharedEntries) Dictionary.OwnEntries();
++                return ref FindValue(key, out _);
++            }
++
+             /// <summary>Attempts to add the specified key and value to the dictionary.</summary>
+             /// <param name="key">The alternate key of the element to add.</param>
+             /// <param name="value">The value of the element to add.</param>
+@@ -964,6 +1011,7 @@ public bool TryAdd(TAlternateKey key, TValue value)
+                 Dictionary<TKey, TValue> dictionary = Dictionary;
+                 IAlternateEqualityComparer<TAlternateKey, TKey> comparer = GetAlternateComparer(dictionary);
+ 
++                if (dictionary._freeList == SharedEntries) dictionary.OwnEntries();
+                 if (dictionary._buckets == null)
+                 {
+                     dictionary.Initialize(0);
+@@ -1078,6 +1126,7 @@ internal static class CollectionsMarshalHelper
+                     ThrowHelper.ThrowArgumentNullException(ExceptionArgument.key);
+                 }
+ 
++                if (dictionary._freeList == SharedEntries) dictionary.OwnEntries();
+                 if (dictionary._buckets == null)
+                 {
+                     dictionary.Initialize(0);
+@@ -1287,6 +1336,14 @@ private void Resize(int newSize, bool forceNewHashCodes)
+             }
+ 
+             _entries = entries;
++            if (_freeList == SharedEntries) _freeList = -1;
++        }
++
++        /// <summary>For those who receive a reference to a value and may write there.</summary>
++        internal ref TValue FindValueToChange(TKey key)
++        {
++            if (_freeList == SharedEntries) OwnEntries();
++            return ref FindValue(key);
+         }
+ 
+         public bool Remove(TKey key)
+@@ -1300,6 +1357,7 @@ public bool Remove(TKey key)
+                 ThrowHelper.ThrowArgumentNullException(ExceptionArgument.key);
+             }
+ 
++            if (_freeList == SharedEntries) OwnEntries();
+             if (_buckets != null)
+             {
+                 Debug.Assert(_entries != null, "entries should be non-null");
+@@ -1373,6 +1431,7 @@ public bool Remove(TKey key, [MaybeNullWhen(false)] out TValue value)
+                 ThrowHelper.ThrowArgumentNullException(ExceptionArgument.key);
+             }
+ 
++            if (_freeList == SharedEntries) OwnEntries();
+             if (_buckets != null)
+             {
+                 Debug.Assert(_entries != null, "entries should be non-null");
+diff --git a/src/libraries/System.Private.CoreLib/src/System/Globalization/InvariantModeCasing.cs b/src/libraries/System.Private.CoreLib/src/System/Globalization/InvariantModeCasing.cs
+index 5c6dfadf073bd2eded12d8208c82aeff53508830..6e43678a49ddc5609be1952ccff46c5e0fd857bb 100644
+--- a/src/libraries/System.Private.CoreLib/src/System/Globalization/InvariantModeCasing.cs
++++ b/src/libraries/System.Private.CoreLib/src/System/Globalization/InvariantModeCasing.cs
+@@ -25,7 +25,13 @@ internal static string ToLower(string s)
+ 
+             ReadOnlySpan<char> source = s;
+ 
++            // Most often plain letters without anything to change: no need of the tables for these.
+             int i = 0;
++            while (i < source.Length && char.IsAscii(source[i]) && !char.IsAsciiLetterUpper(source[i]))
++            {
++                i++;
++            }
++
+             while (i < s.Length)
+             {
+                 if (char.IsHighSurrogate(source[i]) && i < s.Length - 1 && char.IsLowSurrogate(source[i + 1]))
+@@ -72,6 +78,11 @@ internal static string ToUpper(string s)
+             ReadOnlySpan<char> source = s;
+ 
+             int i = 0;
++            while (i < source.Length && char.IsAscii(source[i]) && !char.IsAsciiLetterLower(source[i]))
++            {
++                i++;
++            }
++
+             while (i < s.Length)
+             {
+                 if (char.IsHighSurrogate(source[i]) && i < s.Length - 1 && char.IsLowSurrogate(source[i + 1]))
+@@ -116,6 +127,12 @@ internal static void ToUpper(ReadOnlySpan<char> source, Span<char> destination)
+             for (int i = 0; i < source.Length; i++)
+             {
+                 char c = source[i];
++                if (char.IsAscii(c))
++                {
++                    destination[i] = char.IsAsciiLetterLower(c) ? (char)(c - 0x20) : c;
++                    continue;
++                }
++
+                 if (char.IsHighSurrogate(c) && i < source.Length - 1)
+                 {
+                     char cl = source[i + 1];
+@@ -142,6 +159,12 @@ internal static void ToLower(ReadOnlySpan<char> source, Span<char> destination)
+             for (int i = 0; i < source.Length; i++)
+             {
+                 char c = source[i];
++                if (char.IsAscii(c))
++                {
++                    destination[i] = char.IsAsciiLetterUpper(c) ? (char)(c | 0x20) : c;
++                    continue;
++                }
++
+                 if (char.IsHighSurrogate(c) && i < source.Length - 1)
+                 {
+                     char cl = source[i + 1];
+diff --git a/src/libraries/System.Private.CoreLib/src/System/MemoryExtensions.cs b/src/libraries/System.Private.CoreLib/src/System/MemoryExtensions.cs
+index 96fc6033bf583be91dae6f924f62ed204cf353d1..25abe47c36c518d53f9e7dde3fbaec5d7fe73e9b 100644
+--- a/src/libraries/System.Private.CoreLib/src/System/MemoryExtensions.cs
++++ b/src/libraries/System.Private.CoreLib/src/System/MemoryExtensions.cs
+@@ -2268,6 +2268,21 @@ static int IndexOfDefaultComparer(ReadOnlySpan<T> span, T value)
+                 return IndexOfComparer(span, value, comparer);
+                 static int IndexOfComparer(ReadOnlySpan<T> span, T value, IEqualityComparer<T>? comparer)
+                 {
++                    // Only strings go with this comparer. Without a call for each of them, most differ by their length.
++                    if (comparer is OrdinalCaseSensitiveComparer)
++                    {
++                        string? text = Unsafe.As<T, string?>(ref value);
++                        for (int i = 0; i < span.Length; i++)
++                        {
++                            if (string.Equals(Unsafe.As<T, string?>(ref Unsafe.AsRef(in span[i])), text))
++                            {
++                                return i;
++                            }
++                        }
++
++                        return -1;
++                    }
++
+                     comparer ??= EqualityComparer<T>.Default;
+                     for (int i = 0; i < span.Length; i++)
+                     {
+diff --git a/src/libraries/System.Private.CoreLib/src/System/Runtime/InteropServices/CollectionsMarshal.cs b/src/libraries/System.Private.CoreLib/src/System/Runtime/InteropServices/CollectionsMarshal.cs
+index e52270a905fc430fb7abe55615f5aaae43749856..b6f08c8cb7351947bd5a35ef6484f0e8906bbb0d 100644
+--- a/src/libraries/System.Private.CoreLib/src/System/Runtime/InteropServices/CollectionsMarshal.cs
++++ b/src/libraries/System.Private.CoreLib/src/System/Runtime/InteropServices/CollectionsMarshal.cs
+@@ -76,7 +76,7 @@ public static Span<T> AsSpan<T>(List<T>? list)
+         /// The ref null can be detected using System.Runtime.CompilerServices.Unsafe.IsNullRef
+         /// </remarks>
+         public static ref TValue GetValueRefOrNullRef<TKey, TValue>(Dictionary<TKey, TValue> dictionary, TKey key) where TKey : notnull
+-            => ref dictionary.FindValue(key);
++            => ref dictionary.FindValueToChange(key); // Celeste NX
+ 
+         /// <summary>
+         /// Gets either a ref to a <typeparamref name="TValue"/> in the <see cref="Dictionary{TKey, TValue}"/> or a ref null if it does not exist in the <paramref name="dictionary"/>.
+@@ -93,7 +93,7 @@ public static Span<T> AsSpan<T>(List<T>? list)
+         public static ref TValue GetValueRefOrNullRef<TKey, TValue, TAlternateKey>(Dictionary<TKey, TValue>.AlternateLookup<TAlternateKey> dictionary, TAlternateKey key)
+             where TKey : notnull
+             where TAlternateKey : notnull, allows ref struct
+-            => ref dictionary.FindValue(key, out _);
++            => ref dictionary.FindValueToChange(key); // Celeste NX
+ 
+         /// <summary>
+         /// Gets a ref to a <typeparamref name="TValue"/> in the <see cref="Dictionary{TKey, TValue}"/>, adding a new entry with a default value if it does not exist in the <paramref name="dictionary"/>.
+diff --git a/src/libraries/System.Security.Cryptography/src/System.Security.Cryptography.csproj b/src/libraries/System.Security.Cryptography/src/System.Security.Cryptography.csproj
+index 891a010804fc98654b7161e2034a22729b41ca73..99d3b1924b14a7c9f15043ae4978d18899bd2a54 100644
+--- a/src/libraries/System.Security.Cryptography/src/System.Security.Cryptography.csproj
++++ b/src/libraries/System.Security.Cryptography/src/System.Security.Cryptography.csproj
+@@ -844,7 +844,8 @@
+              Link="Common\System\Security\Cryptography\SlhDsaImplementation.NotSupported.cs" />
+     <Compile Include="System\Security\Cryptography\AesCcm.NotSupported.cs" />
+     <Compile Include="System\Security\Cryptography\AesGcm.NotSupported.cs" />
+-    <Compile Include="System\Security\Cryptography\AesImplementation.NotSupported.cs" />
++    <Compile Include="System\Security\Cryptography\AesCipher.Libnx.cs" />
++    <Compile Include="System\Security\Cryptography\AesImplementation.Libnx.cs" />
+     <Compile Include="System\Security\Cryptography\AsnFormatter.Managed.cs" />
+     <Compile Include="System\Security\Cryptography\CapiHelper.Browser.cs" />
+     <Compile Include="System\Security\Cryptography\ChaCha20Poly1305.NotSupported.cs" />
+diff --git a/src/libraries/System.Security.Cryptography/src/System/Security/Cryptography/AesCipher.Libnx.cs b/src/libraries/System.Security.Cryptography/src/System/Security/Cryptography/AesCipher.Libnx.cs
+new file mode 100644
+index 0000000000000000000000000000000000000000..aab3e20ade1834533bcdbc85a5646d40ead3b6cd
+--- /dev/null
++++ b/src/libraries/System.Security.Cryptography/src/System/Security/Cryptography/AesCipher.Libnx.cs
+@@ -0,0 +1,303 @@
++// Licensed to the .NET Foundation under one or more agreements.
++// The .NET Foundation licenses this file to you under the MIT license.
++
++using System.Buffers.Binary;
++
++namespace System.Security.Cryptography
++{
++    /// <summary>
++    /// AES (FIPS 197) in C#, with the ECB, CBC and CFB modes: there is no cryptography library on this system.
++    /// The time it takes depends on the key: it reads the files of games, it does not protect a server.
++    /// </summary>
++    internal sealed class AesCipher : BasicSymmetricCipher, ILiteSymmetricCipher
++    {
++        private const int Block = 16;
++        private static readonly byte[] s_box = new byte[256], s_inverse = new byte[256];
++
++        private readonly byte[] _keys;      // one block per round, and one more
++        private readonly byte[] _start = new byte[Block];
++        private readonly byte[] _last = new byte[Block];
++        private readonly CipherMode _mode;
++        private readonly int _feedback;
++        private readonly bool _encrypting;
++
++        static AesCipher()
++        {
++            // The multiplicative inverse in GF(2^8), found by walking the field with 3 and with its inverse, then the affine step.
++            byte p = 1, q = 1;
++            do
++            {
++                p = (byte)(p ^ (p << 1) ^ ((p & 0x80) != 0 ? 0x1b : 0));
++                q ^= (byte)(q << 1);
++                q ^= (byte)(q << 2);
++                q ^= (byte)(q << 4);
++                if ((q & 0x80) != 0)
++                {
++                    q ^= 0x09;
++                }
++                byte s = (byte)(q ^ byte.RotateLeft(q, 1) ^ byte.RotateLeft(q, 2) ^ byte.RotateLeft(q, 3) ^ byte.RotateLeft(q, 4) ^ 0x63);
++                s_box[p] = s;
++                s_inverse[s] = p;
++            }
++            while (p != 1);
++            s_box[0] = 0x63;
++            s_inverse[0x63] = 0;
++        }
++
++        internal AesCipher(CipherMode mode, ReadOnlySpan<byte> key, ReadOnlySpan<byte> iv, int blockSize, int paddingSize, int feedback, bool encrypting)
++            : base(null, blockSize, paddingSize)
++        {
++            if (mode is not (CipherMode.ECB or CipherMode.CBC or CipherMode.CFB))
++            {
++                throw new NotSupportedException();
++            }
++
++            _mode = mode;
++            _feedback = feedback;
++            _encrypting = encrypting;
++            _keys = Expand(key);
++            Reset(iv);
++        }
++
++        private static byte[] Expand(ReadOnlySpan<byte> key)
++        {
++            byte[] keys = new byte[(key.Length / 4 + 7) * Block];
++            key.CopyTo(keys);
++            Span<byte> word = stackalloc byte[4];
++            byte round = 1;
++            for (int at = key.Length; at < keys.Length; at += 4)
++            {
++                keys.AsSpan(at - 4, 4).CopyTo(word);
++                if (at % key.Length == 0)
++                {
++                    (word[0], word[1], word[2], word[3]) = ((byte)(s_box[word[1]] ^ round), s_box[word[2]], s_box[word[3]], s_box[word[0]]);
++                    round = Twice(round);
++                }
++                else if (key.Length == 32 && at % key.Length == 16)
++                {
++                    for (int i = 0; i < 4; i++)
++                    {
++                        word[i] = s_box[word[i]];
++                    }
++                }
++                for (int i = 0; i < 4; i++)
++                {
++                    keys[at + i] = (byte)(keys[at + i - key.Length] ^ word[i]);
++                }
++            }
++            return keys;
++        }
++
++        private static byte Twice(byte x) => (byte)((x << 1) ^ ((x & 0x80) != 0 ? 0x1b : 0));
++
++        private void Encrypt(Span<byte> state)
++        {
++            Span<byte> moved = stackalloc byte[Block];
++            Xor(state, _keys);
++            for (int round = Block; ; round += Block)
++            {
++                for (int i = 0; i < Block; i++)
++                {
++                    moved[i] = s_box[state[(i * 5) & 15]];
++                }
++                bool last = round == _keys.Length - Block;
++                for (int c = 0; c < Block && !last; c += 4)
++                {
++                    byte a = moved[c], b = moved[c + 1], d = moved[c + 2], e = moved[c + 3], all = (byte)(a ^ b ^ d ^ e);
++                    moved[c] ^= (byte)(all ^ Twice((byte)(a ^ b)));
++                    moved[c + 1] ^= (byte)(all ^ Twice((byte)(b ^ d)));
++                    moved[c + 2] ^= (byte)(all ^ Twice((byte)(d ^ e)));
++                    moved[c + 3] ^= (byte)(all ^ Twice((byte)(e ^ a)));
++                }
++                moved.CopyTo(state);
++                Xor(state, _keys.AsSpan(round));
++                if (last)
++                {
++                    return;
++                }
++            }
++        }
++
++        private void Decrypt(Span<byte> state)
++        {
++            Span<byte> moved = stackalloc byte[Block];
++            Xor(state, _keys.AsSpan(_keys.Length - Block));
++            for (int round = _keys.Length - 2 * Block; ; round -= Block)
++            {
++                for (int i = 0; i < Block; i++)
++                {
++                    moved[(i * 5) & 15] = s_inverse[state[i]];
++                }
++                moved.CopyTo(state);
++                Xor(state, _keys.AsSpan(round));
++                if (round == 0)
++                {
++                    return;
++                }
++                for (int c = 0; c < Block; c += 4)
++                {
++                    // The inverse mix is the usual one after this first step.
++                    byte even = Twice(Twice((byte)(state[c] ^ state[c + 2]))), odd = Twice(Twice((byte)(state[c + 1] ^ state[c + 3])));
++                    byte a = (byte)(state[c] ^ even), b = (byte)(state[c + 1] ^ odd), d = (byte)(state[c + 2] ^ even), e = (byte)(state[c + 3] ^ odd), all = (byte)(a ^ b ^ d ^ e);
++                    state[c] = (byte)(a ^ all ^ Twice((byte)(a ^ b)));
++                    state[c + 1] = (byte)(b ^ all ^ Twice((byte)(b ^ d)));
++                    state[c + 2] = (byte)(d ^ all ^ Twice((byte)(d ^ e)));
++                    state[c + 3] = (byte)(e ^ all ^ Twice((byte)(e ^ a)));
++                }
++            }
++        }
++
++        private static void Xor(Span<byte> to, ReadOnlySpan<byte> with)
++        {
++            for (int i = 0; i < to.Length; i++)
++            {
++                to[i] ^= with[i];
++            }
++        }
++
++        public override int Transform(ReadOnlySpan<byte> input, Span<byte> output)
++        {
++            // Both may be the same memory: each piece is copied before anything is written.
++            int size = _mode == CipherMode.CFB ? _feedback : Block;
++            Span<byte> piece = stackalloc byte[Block], read = stackalloc byte[Block];
++            piece = piece.Slice(0, size);
++            read = read.Slice(0, size);
++            for (int at = 0; at < input.Length; at += size)
++            {
++                input.Slice(at, size).CopyTo(read);
++                if (_mode == CipherMode.CFB)
++                {
++                    Feed(read, piece);
++                }
++                else
++                {
++                    read.CopyTo(piece);
++                    if (_encrypting)
++                    {
++                        if (_mode == CipherMode.CBC)
++                        {
++                            Xor(piece, _last);
++                        }
++                        Encrypt(piece);
++                        piece.CopyTo(_last);
++                    }
++                    else
++                    {
++                        Decrypt(piece);
++                        if (_mode == CipherMode.CBC)
++                        {
++                            Xor(piece, _last);
++                        }
++                        read.CopyTo(_last);
++                    }
++                }
++                piece.CopyTo(output.Slice(at, size));
++            }
++            return input.Length;
++        }
++
++        private void Feed(ReadOnlySpan<byte> read, Span<byte> piece)
++        {
++            Span<byte> stream = stackalloc byte[Block];
++            _last.CopyTo(stream);
++            Encrypt(stream);
++            read.CopyTo(piece);
++            Xor(piece, stream);
++            // What was sent takes its place at the end of the next block.
++            _last.AsSpan(read.Length).CopyTo(_last);
++            (_encrypting ? piece : read).CopyTo(_last.AsSpan(Block - read.Length));
++        }
++
++        public override int TransformFinal(ReadOnlySpan<byte> input, Span<byte> output)
++        {
++            int written = Transform(input, output);
++            _start.CopyTo(_last, 0);
++            return written;
++        }
++
++        public void Reset(ReadOnlySpan<byte> iv)
++        {
++            Array.Clear(_start);
++            if (_mode != CipherMode.ECB)
++            {
++                iv.CopyTo(_start);
++            }
++            _start.CopyTo(_last, 0);
++        }
++
++        protected override void Dispose(bool disposing)
++        {
++            if (disposing)
++            {
++                CryptographicOperations.ZeroMemory(_keys);
++                CryptographicOperations.ZeroMemory(_start);
++                CryptographicOperations.ZeroMemory(_last);
++            }
++            base.Dispose(disposing);
++        }
++    }
++
++    /// <summary>MD5 (RFC 1321), of a whole message.</summary>
++    internal static class Md5Message
++    {
++        private static ReadOnlySpan<byte> Turns => [7, 12, 17, 22, 5, 9, 14, 20, 4, 11, 16, 23, 6, 10, 15, 21];
++        private static readonly uint[] s_sines = MakeSines();
++
++        private static uint[] MakeSines()
++        {
++            uint[] sines = new uint[64];
++            for (int i = 0; i < 64; i++)
++            {
++                sines[i] = (uint)(long)Math.Floor(Math.Abs(Math.Sin(i + 1)) * 4294967296.0);
++            }
++            return sines;
++        }
++
++        internal static byte[] Hash(ReadOnlySpan<byte> data)
++        {
++            Span<uint> state = [0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476];
++            int whole = data.Length & ~63, rest = data.Length - whole;
++            for (int at = 0; at < whole; at += 64)
++            {
++                Add(state, data.Slice(at, 64));
++            }
++            Span<byte> end = stackalloc byte[128];
++            end.Clear();
++            data.Slice(whole).CopyTo(end);
++            end[rest] = 0x80;
++            int length = rest < 56 ? 64 : 128;
++            BinaryPrimitives.WriteUInt64LittleEndian(end.Slice(length - 8), (ulong)data.Length * 8);
++            for (int at = 0; at < length; at += 64)
++            {
++                Add(state, end.Slice(at, 64));
++            }
++            byte[] hash = new byte[16];
++            for (int i = 0; i < 4; i++)
++            {
++                BinaryPrimitives.WriteUInt32LittleEndian(hash.AsSpan(i * 4), state[i]);
++            }
++            return hash;
++        }
++
++        private static void Add(Span<uint> state, ReadOnlySpan<byte> block)
++        {
++            uint a = state[0], b = state[1], c = state[2], d = state[3];
++            for (int i = 0; i < 64; i++)
++            {
++                (uint mixed, int from) = (i >> 4) switch
++                {
++                    0 => ((b & c) | (~b & d), i),
++                    1 => ((d & b) | (~d & c), (5 * i + 1) & 15),
++                    2 => (b ^ c ^ d, (3 * i + 5) & 15),
++                    _ => (c ^ (b | ~d), (7 * i) & 15),
++                };
++                uint sum = a + mixed + s_sines[i] + BinaryPrimitives.ReadUInt32LittleEndian(block.Slice(from * 4));
++                (a, d, c, b) = (d, c, b, b + uint.RotateLeft(sum, Turns[(i >> 4) * 4 + (i & 3)]));
++            }
++            state[0] += a;
++            state[1] += b;
++            state[2] += c;
++            state[3] += d;
++        }
++    }
++}
+diff --git a/src/libraries/System.Security.Cryptography/src/System/Security/Cryptography/AesImplementation.Libnx.cs b/src/libraries/System.Security.Cryptography/src/System/Security/Cryptography/AesImplementation.Libnx.cs
+new file mode 100644
+index 0000000000000000000000000000000000000000..3ad19c09c673f0344eb777c3445302fa091bac96
+--- /dev/null
++++ b/src/libraries/System.Security.Cryptography/src/System/Security/Cryptography/AesImplementation.Libnx.cs
+@@ -0,0 +1,29 @@
++// Licensed to the .NET Foundation under one or more agreements.
++// The .NET Foundation licenses this file to you under the MIT license.
++
++namespace System.Security.Cryptography
++{
++    internal sealed partial class AesImplementation : Aes
++    {
++        private static UniversalCryptoTransform CreateTransformCore(
++            CipherMode cipherMode,
++            PaddingMode paddingMode,
++            ReadOnlySpan<byte> key,
++            byte[]? iv,
++            int blockSize,
++            int paddingSize,
++            int feedback,
++            bool encrypting) =>
++            UniversalCryptoTransform.Create(paddingMode, new AesCipher(cipherMode, key, iv, blockSize, paddingSize, feedback, encrypting), encrypting);
++
++        private static AesCipher CreateLiteCipher(
++            CipherMode cipherMode,
++            ReadOnlySpan<byte> key,
++            ReadOnlySpan<byte> iv,
++            int blockSize,
++            int paddingSize,
++            int feedback,
++            bool encrypting) =>
++            new AesCipher(cipherMode, key, iv, blockSize, paddingSize, feedback, encrypting);
++    }
++}
+diff --git a/src/libraries/System.Security.Cryptography/src/System/Security/Cryptography/HMACHashProvider.Browser.Managed.cs b/src/libraries/System.Security.Cryptography/src/System/Security/Cryptography/HMACHashProvider.Browser.Managed.cs
+index 893da85f4a35414adf32a889cc61c84185bbcf9b..2e8593f62f84ce3ece2430940981ec741095019b 100644
+--- a/src/libraries/System.Security.Cryptography/src/System/Security/Cryptography/HMACHashProvider.Browser.Managed.cs
++++ b/src/libraries/System.Security.Cryptography/src/System/Security/Cryptography/HMACHashProvider.Browser.Managed.cs
+@@ -24,6 +24,7 @@ public HMACManagedHashProvider(string hashAlgorithmId, ReadOnlySpan<byte> key)
+ 
+             (_blockSizeValue, _hashSizeValue) = hashAlgorithmId switch
+             {
++                HashAlgorithmNames.MD5 => (64, 128 / 8),
+                 HashAlgorithmNames.SHA1 => (64, 160 / 8),
+                 HashAlgorithmNames.SHA256 => (64, 256 / 8),
+                 HashAlgorithmNames.SHA384 => (128, 384 / 8),
+diff --git a/src/libraries/System.Security.Cryptography/src/System/Security/Cryptography/HashProviderDispenser.Browser.cs b/src/libraries/System.Security.Cryptography/src/System/Security/Cryptography/HashProviderDispenser.Browser.cs
+index b55a49c2ebfde3a38d0e5c2a2bb7c6166512098a..93296b578fc59117e6e7043203a100fe240a3723 100644
+--- a/src/libraries/System.Security.Cryptography/src/System/Security/Cryptography/HashProviderDispenser.Browser.cs
++++ b/src/libraries/System.Security.Cryptography/src/System/Security/Cryptography/HashProviderDispenser.Browser.cs
+@@ -11,6 +11,7 @@ internal static bool HashSupported(string hashAlgorithmId)
+         {
+             switch (hashAlgorithmId)
+             {
++                case HashAlgorithmNames.MD5:
+                 case HashAlgorithmNames.SHA1:
+                 case HashAlgorithmNames.SHA256:
+                 case HashAlgorithmNames.SHA384:
+@@ -33,6 +34,7 @@ public static HashProvider CreateHashProvider(string hashAlgorithmId)
+         {
+             switch (hashAlgorithmId)
+             {
++                case HashAlgorithmNames.MD5:
+                 case HashAlgorithmNames.SHA1:
+                 case HashAlgorithmNames.SHA256:
+                 case HashAlgorithmNames.SHA384:
+@@ -96,6 +98,7 @@ public static unsafe HashProvider CreateMacProvider(string hashAlgorithmId, Read
+         {
+             switch (hashAlgorithmId)
+             {
++                case HashAlgorithmNames.MD5:
+                 case HashAlgorithmNames.SHA1:
+                 case HashAlgorithmNames.SHA256:
+                 case HashAlgorithmNames.SHA384:
+diff --git a/src/libraries/System.Security.Cryptography/src/System/Security/Cryptography/SHAHashProvider.Browser.Managed.cs b/src/libraries/System.Security.Cryptography/src/System/Security/Cryptography/SHAHashProvider.Browser.Managed.cs
+index ac94dcb8dae393c6c2e091e766c8b859376c25f7..9d6db7e78278e2324d7d634186e8f8fff6fea091 100644
+--- a/src/libraries/System.Security.Cryptography/src/System/Security/Cryptography/SHAHashProvider.Browser.Managed.cs
++++ b/src/libraries/System.Security.Cryptography/src/System/Security/Cryptography/SHAHashProvider.Browser.Managed.cs
+@@ -32,6 +32,8 @@ private static (SHAManagedImplementationBase, int) CreateFromHashAlgorithmId(str
+         {
+             switch (hashAlgorithmId)
+             {
++                case HashAlgorithmNames.MD5:
++                    return (new MD5ManagedImplementation(), 16);
+                 case HashAlgorithmNames.SHA1:
+                     return (new SHA1ManagedImplementation(), 20);
+                 case HashAlgorithmNames.SHA256:
+@@ -108,6 +110,17 @@ private abstract class SHAManagedImplementationBase
+             public abstract byte[] HashFinal();
+         }
+ 
++        private sealed class MD5ManagedImplementation : SHAManagedImplementationBase
++        {
++            private byte[] _hash = Md5Message.Hash(default);
++
++            public override void Initialize() => _hash = Md5Message.Hash(default);
++
++            public override void HashCore(byte[] partIn, int ibStart, int cbSize) => _hash = Md5Message.Hash(partIn.AsSpan(ibStart, cbSize));
++
++            public override byte[] HashFinal() => _hash;
++        }
++
+         private sealed class SHA1ManagedImplementation : SHAManagedImplementationBase
+         {
+             // It's ok to use a "non-secret purposes" hashing implementation here, as this is only
+diff --git a/src/native/libs/Common/libnx_threads.c b/src/native/libs/Common/libnx_threads.c
+index 18755771f3286de297fabfde0bda91943227a63b..de7aa06593a759c042f8b7978c23c612e1bdd268 100644
+--- a/src/native/libs/Common/libnx_threads.c
++++ b/src/native/libs/Common/libnx_threads.c
+@@ -123,3 +123,44 @@ void LibnxFlushProcessWriteBuffers(void)
+     __atomic_thread_fence(__ATOMIC_SEQ_CST);
+     mutexUnlock(&registryLock);
+ }
++
++// Diagnostics for a stuck process: where one registered thread is. Fills up to
++// max return addresses, starting with pc and lr. Returns the count, -1 at the end.
++int LibnxSnapshotThread(int index, unsigned* handle, uint64_t* frames, int max)
++{
++    // Pausing a thread without this lock makes a concurrent pause fail, which is fatal for its caller.
++    // A negative max only wants a sample: give up. Otherwise the owner may be stuck too: go on after two seconds.
++    const bool sample = max < 0;
++    if (sample) max = -max;
++    bool locked = mutexTryLock(&registryLock);
++    if (!locked && sample) return 0;
++    for (int i = 0; i < 2000 && !locked; i++) { svcSleepThread(1000000); locked = mutexTryLock(&registryLock); }
++    LibnxThreadRegistration* r = registrations;
++    while (r && index-- > 0) r = r->next;
++    int count = -1;
++    if (r)
++    {
++        count = 0;
++        *handle = r->handle | (r->paused ? 0x80000000u : 0) | (locked ? 0 : 0x40000000u);
++        bool paused = r->handle != CurrentThreadHandle() && R_SUCCEEDED(svcSetThreadActivity(r->handle, ThreadActivity_Paused));
++        ThreadContext context;
++        if (R_SUCCEEDED(svcGetThreadContext3(&context, r->handle)))
++        {
++            frames[count++] = context.pc.x;
++            frames[count++] = context.lr;
++            uint64_t fp = context.fp;
++            while (count < max && fp && !(fp & 7))
++            {
++                MemoryInfo info; u32 page;
++                if (R_FAILED(svcQueryMemory(&info, &page, fp)) || !(info.perm & Perm_R) || info.addr + info.size - fp < 16) break;
++                uint64_t next = ((uint64_t*)fp)[0];
++                frames[count++] = ((uint64_t*)fp)[1];
++                if (next <= fp) break;
++                fp = next;
++            }
++        }
++        if (paused && !r->paused) svcSetThreadActivity(r->handle, ThreadActivity_Runnable);
++    }
++    if (locked) mutexUnlock(&registryLock);
++    return count;
++}
+diff --git a/src/native/libs/Common/nxvm.c b/src/native/libs/Common/nxvm.c
+index 1ee2ad289d38bdaf1852f271210ce25ef213550c..ef0c942d0263eb9b09fc010a10e1ab0f0a7c324b 100644
+--- a/src/native/libs/Common/nxvm.c
++++ b/src/native/libs/Common/nxvm.c
+@@ -4,6 +4,10 @@
+ #include <string.h>
+ 
+ #define PAGE ((size_t)0x1000)
++// Horizon maps the largest pages that both the virtual and the physical address allow.
++// The process heap is made of naturally aligned blocks, so giving the pool and the arena
++// this alignment lets one TLB entry cover 2 MiB of managed objects instead of 4 KiB.
++#define LARGE_PAGE ((size_t)0x200000)
+ #define NEW_PAGE UINT32_C(0x80000000)
+ #define INDEX_MASK UINT32_C(0x7fffffff)
+ 
+@@ -79,7 +83,7 @@ static bool initialize_locked(size_t backing_bytes, bool data_alias) {
+             !envIsSyscallHinted(0x73) || !envIsSyscallHinted(0x77) ||
+             !envIsSyscallHinted(0x78)) goto end;
+     } else if (!envIsSyscallHinted(0x04) || !envIsSyscallHinted(0x05)) goto end;
+-    unsigned char *p = aligned_alloc(PAGE, backing_bytes);
++    unsigned char *p = aligned_alloc(data_alias ? LARGE_PAGE : PAGE, backing_bytes);
+     unsigned char *u = calloc(backing_bytes / PAGE, 1);
+     if (!p || !u) { free(p); free(u); goto end; }
+     // Claim virtual space before PAL/GC workers scatter their native stacks
+@@ -94,7 +98,8 @@ static bool initialize_locked(size_t backing_bytes, bool data_alias) {
+     if (!data_alias && wanted > stack_bytes / 2) wanted = (stack_bytes / 2) & ~(PAGE - 1);
+     virtmemLock();
+     for (size_t bytes = wanted; bytes >= minimum; bytes = (bytes / 2) & ~(PAGE - 1)) {
+-        void *base = data_alias ? virtmemFindCodeMemory(bytes, PAGE) : virtmemFindStack(bytes, PAGE);
++        void *base = data_alias ? virtmemFindCodeMemory(bytes + LARGE_PAGE, PAGE) : virtmemFindStack(bytes, PAGE);
++        if (data_alias) base = (void *)(((uintptr_t)base + LARGE_PAGE - 1) & ~(LARGE_PAGE - 1));
+         if (data_alias && bytes != backing_bytes) break;
+         if (!base) continue;
+         arena_reservation = virtmemAddReservation(base, bytes);
+diff --git a/src/native/libs/System.Native/entrypoints.c b/src/native/libs/System.Native/entrypoints.c
+index 6d63c0b688898841e7a4bbc288c74a57cfe603c2..c0642b2b25cf8abea809c8692b13473010d1953b 100644
+--- a/src/native/libs/System.Native/entrypoints.c
++++ b/src/native/libs/System.Native/entrypoints.c
+@@ -184,6 +184,11 @@ static const Entry s_sysNative[] =
+     DllImportEntry(SystemNative_CreateSocketEventPort)
+     DllImportEntry(SystemNative_CloseSocketEventPort)
+     DllImportEntry(SystemNative_CreateSocketEventBuffer)
++#if defined(TARGET_LIBNX)
++    DllImportEntry(SystemNative_CreateSocketBell)
++    DllImportEntry(SystemNative_RingSocketBell)
++    DllImportEntry(SystemNative_HushSocketBell)
++#endif
+     DllImportEntry(SystemNative_FreeSocketEventBuffer)
+     DllImportEntry(SystemNative_TryChangeSocketEventRegistration)
+     DllImportEntry(SystemNative_WaitForSocketEvents)
+diff --git a/src/native/libs/System.Native/pal_io_libnx.h b/src/native/libs/System.Native/pal_io_libnx.h
+index f833c9239c34a9f085ff27ef3e5b21795fc2cd44..d8d65d841c2a03481050c694c47b0960e3b5223e 100644
+--- a/src/native/libs/System.Native/pal_io_libnx.h
++++ b/src/native/libs/System.Native/pal_io_libnx.h
+@@ -10,59 +10,77 @@ static bool LibnxPageLength(uint64_t length, size_t* rounded)
+     return true;
+ }
+ 
+-// libnx/newlib has no positional I/O syscall. Serialize regular-file position
+-// operations within System.Native, including duplicated descriptors. Descriptor
+-// ownership remains with SafeFileHandle; foreign native users of the same open
+-// file description must not bypass this serialization. Pipes/terminals do not
+-// hold the lock across blocking read/write, so a pipe reader cannot deadlock its
+-// writer. This is a BCL adapter, not a replacement global libc pread/pwrite.
+-static pthread_mutex_t libnxFilePositionLock = PTHREAD_MUTEX_INITIALIZER;
++// newlib has no positional read or write: the position is moved, used and put back, so whoever uses the same open file
++// has to wait. Descriptors made by dup share one handle, and the lock goes with the handle. It is not one lock for every
++// file: a long read of one held back every other, down to the main thread that only wanted to move in a small one.
++// Pipes and terminals do not hold it across a read or write that blocks, so a pipe reader cannot deadlock its writer.
++// SafeFileHandle owns the descriptors; native code that uses the same open file has to stay away from its position.
++enum { LibnxFileLocks = 256 };
++static pthread_mutex_t libnxFileLocks[LibnxFileLocks] = { [0 ... LibnxFileLocks - 1] = PTHREAD_MUTEX_INITIALIZER };
++static pthread_mutex_t* LibnxLockOf(int fd)
++{
++    uintptr_t handle = (uintptr_t)__get_handle(fd);
++    return &libnxFileLocks[((handle >> 4) ^ (handle >> 12)) % LibnxFileLocks];
++}
++// The host reads at a place without touching the position, so without a lock. Negative: read it the long way.
++extern ssize_t HostReadAt(int fd, void* buffer, size_t size, off_t offset) __attribute__((weak));
++
+ static bool LibnxIsRegularFile(int fd)
+ {
++    // Everything on the SD card is a regular file: asking for its attributes costs several system requests.
++    static int sdDevice = -1;
++    if (sdDevice < 0) sdDevice = FindDevice("sdmc:");
++    __handle* handle = __get_handle(fd);
++    if (handle && sdDevice >= 0 && (int)handle->device == sdDevice) return true;
+     struct stat info;
+     return fstat(fd, &info) == 0 && S_ISREG(info.st_mode);
+ }
+ static ssize_t LibnxRead(int fd, void* buffer, size_t size)
+ {
+     bool regular = LibnxIsRegularFile(fd);
+-    if (regular && pthread_mutex_lock(&libnxFilePositionLock)) abort();
++    pthread_mutex_t* lock = LibnxLockOf(fd);
++    if (regular && pthread_mutex_lock(lock)) abort();
+     ssize_t result = read(fd, buffer, size);
+     int error = errno;
+-    if (regular && pthread_mutex_unlock(&libnxFilePositionLock)) abort();
++    if (regular && pthread_mutex_unlock(lock)) abort();
+     errno = error;
+     return result;
+ }
+ static ssize_t LibnxWrite(int fd, const void* buffer, size_t size)
+ {
+     bool regular = LibnxIsRegularFile(fd);
+-    if (regular && pthread_mutex_lock(&libnxFilePositionLock)) abort();
++    pthread_mutex_t* lock = LibnxLockOf(fd);
++    if (regular && pthread_mutex_lock(lock)) abort();
+     ssize_t result = write(fd, buffer, size);
+     int error = errno;
+-    if (regular && pthread_mutex_unlock(&libnxFilePositionLock)) abort();
++    if (regular && pthread_mutex_unlock(lock)) abort();
+     errno = error;
+     return result;
+ }
+ static off_t LibnxSeek(int fd, off_t offset, int whence)
+ {
+-    if (pthread_mutex_lock(&libnxFilePositionLock)) abort();
++    pthread_mutex_t* lock = LibnxLockOf(fd);
++    if (pthread_mutex_lock(lock)) abort();
+     off_t result = lseek(fd, offset, whence);
+     int error = errno;
+-    if (pthread_mutex_unlock(&libnxFilePositionLock)) abort();
++    if (pthread_mutex_unlock(lock)) abort();
+     errno = error;
+     return result;
+ }
+ static int LibnxClose(int fd)
+ {
+-    if (pthread_mutex_lock(&libnxFilePositionLock)) abort();
++    pthread_mutex_t* lock = LibnxLockOf(fd);
++    if (pthread_mutex_lock(lock)) abort();
+     int result = close(fd);
+     int error = errno;
+-    if (pthread_mutex_unlock(&libnxFilePositionLock)) abort();
++    if (pthread_mutex_unlock(lock)) abort();
+     errno = error;
+     return result;
+ }
+ static int LibnxDup(int fd)
+ {
+-    if (pthread_mutex_lock(&libnxFilePositionLock)) abort();
++    pthread_mutex_t* lock = LibnxLockOf(fd);
++    if (pthread_mutex_lock(lock)) abort();
+     // libnx fcntl supports socket flags, not F_DUPFD[_CLOEXEC]. Its unsupported
+     // command return can be positive ENOTSUP, which is not a valid duplicate.
+     // libsysbase dup maintains real shared handle ownership. Validate through
+@@ -77,27 +95,36 @@ static int LibnxDup(int fd)
+         if (result < 0 && errno == 0) errno = EMFILE;
+     }
+     int error=errno;
+-    if (pthread_mutex_unlock(&libnxFilePositionLock)) abort();
++    if (pthread_mutex_unlock(lock)) abort();
+     errno=error;
+     return result;
+ }
+ static ssize_t LibnxPositionedIO(int fd, void* buffer, size_t size, off_t offset, bool writing)
+ {
+     if (offset < 0) { errno = EINVAL; return -1; }
+-    if (pthread_mutex_lock(&libnxFilePositionLock)) abort();
++    if (!writing && HostReadAt) {
++        ssize_t read = HostReadAt(fd, buffer, size, offset);
++        if (read >= 0) return read;
++    }
++    pthread_mutex_t* lock = LibnxLockOf(fd);
++    if (pthread_mutex_lock(lock)) abort();
+     off_t previous = lseek(fd, 0, SEEK_CUR);
+     ssize_t result = -1;
+-    // fsdev rejects reads whose starting offset exceeds the file size. Read
+-    // from exact EOF instead, preserving access checks in the underlying read.
+-    // A regular-file read there returns zero without exposing unrelated bytes.
+-    if (!writing && previous != (off_t)-1) {
+-        struct stat info;
+-        if (fstat(fd, &info) == 0 && S_ISREG(info.st_mode) && offset > info.st_size)
+-            offset = info.st_size;
+-    }
+     if (previous != (off_t)-1 && lseek(fd, offset, SEEK_SET) != (off_t)-1) {
+         result = writing ? write(fd, buffer, size) : read(fd, buffer, size);
+         int error = errno;
++        // fsdev rejects reads whose starting offset exceeds the file size. Read
++        // from exact EOF instead, preserving access checks in the underlying read.
++        // A regular-file read there returns zero without exposing unrelated bytes.
++        // Asking for the size costs several requests to the system: only after a failure.
++        if (result < 0 && !writing) {
++            struct stat info;
++            if (fstat(fd, &info) == 0 && S_ISREG(info.st_mode) && offset > info.st_size &&
++                lseek(fd, info.st_size, SEEK_SET) != (off_t)-1) {
++                result = read(fd, buffer, size);
++                error = errno;
++            }
++        }
+         if (lseek(fd, previous, SEEK_SET) == (off_t)-1) {
+             result = -1;
+             error = errno;
+@@ -105,7 +132,7 @@ static ssize_t LibnxPositionedIO(int fd, void* buffer, size_t size, off_t offset
+         errno = error;
+     }
+     int error = errno;
+-    if (pthread_mutex_unlock(&libnxFilePositionLock)) abort();
++    if (pthread_mutex_unlock(lock)) abort();
+     errno = error;
+     return result;
+ }
+diff --git a/src/native/libs/System.Native/pal_networking.c b/src/native/libs/System.Native/pal_networking.c
+index 3a594320246657a85b1ca8b1b51a0debec8c5f57..aed850825b7bf4aa9c753cd58e100a20279822e1 100644
+--- a/src/native/libs/System.Native/pal_networking.c
++++ b/src/native/libs/System.Native/pal_networking.c
+@@ -351,6 +351,14 @@ static int32_t CopySockAddrToIPAddress(sockaddr* addr, sa_family_t family, IPAdd
+     return -1;
+ }
+ 
++#if defined(TARGET_LIBNX)
++// The application starts the network when something first asks for it.
++extern int HostNetworkReady(void) __attribute__((weak));
++#define NETWORK_MISSING (HostNetworkReady != NULL && !HostNetworkReady())
++#else
++#define NETWORK_MISSING 0
++#endif
++
+ int32_t SystemNative_GetHostEntryForName(const uint8_t* address, int32_t addressFamily, HostEntry* entry)
+ {
+     if (address == NULL || entry == NULL)
+@@ -376,6 +384,11 @@ int32_t SystemNative_GetHostEntryForName(const uint8_t* address, int32_t address
+     hint.ai_flags = AI_CANONNAME;
+     hint.ai_family = platformFamily;
+ 
++    if (NETWORK_MISSING)
++    {
++        return GetAddrInfoErrorFlags_EAI_NONAME;
++    }
++
+     int result = getaddrinfo((const char*)address, NULL, &hint, &info);
+     if (result != 0)
+     {
+@@ -683,7 +696,11 @@ int32_t SystemNative_GetDomainName(uint8_t* name, int32_t nameLength)
+ 
+ int32_t SystemNative_GetHostName(uint8_t* name, int32_t nameLength)
+ {
+-#if HAVE_GETHOSTNAME
++#if TARGET_LIBNX
++    // The network is not started, and a mod may only want something to show.
++    SafeStringCopy((char*)name, (size_t)nameLength, "switch");
++    return 0;
++#elif HAVE_GETHOSTNAME
+     assert(name != NULL);
+     assert(nameLength > 0);
+ 
+@@ -2884,6 +2901,12 @@ int32_t SystemNative_Socket(int32_t addressFamily, int32_t socketType, int32_t p
+         return Error_EPROTONOSUPPORT;
+     }
+ 
++    if (NETWORK_MISSING)
++    {
++        *createdSocket = -1;
++        return Error_ENETDOWN;
++    }
++
+ #if defined(SOCK_CLOEXEC) && !defined(TARGET_LIBNX)
+     platformSocketType |= SOCK_CLOEXEC;
+ #endif
+@@ -3518,6 +3541,40 @@ int32_t SystemNative_CloseSocketEventPort(intptr_t port)
+     return CloseSocketEventPortInner(ToFileDescriptor(port));
+ }
+ 
++#if defined(TARGET_LIBNX)
++// The thread that waits for every socket is told that there is something new to wait for by a message that it sends to itself:
++// the system has nothing else that ends a poll.
++int32_t SystemNative_CreateSocketBell(void)
++{
++    struct sockaddr_in here;
++    socklen_t size = sizeof(here);
++    memset(&here, 0, sizeof(here));
++    here.sin_family = AF_INET;
++    here.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
++
++    int bell = NETWORK_MISSING ? -1 : socket(AF_INET, SOCK_DGRAM, 0);
++    if (bell >= 0 && (bind(bell, (struct sockaddr*)&here, sizeof(here)) != 0 || getsockname(bell, (struct sockaddr*)&here, &size) != 0 ||
++        connect(bell, (struct sockaddr*)&here, sizeof(here)) != 0))
++    {
++        close(bell);
++        bell = -1;
++    }
++    return bell;
++}
++
++void SystemNative_RingSocketBell(int32_t bell)
++{
++    send(bell, "", 1, MSG_DONTWAIT);
++}
++
++void SystemNative_HushSocketBell(int32_t bell)
++{
++    // One at a time, or the console could wait here for the next one. Another that came since ends the next poll at once.
++    char nothing[8];
++    recv(bell, nothing, sizeof(nothing), MSG_DONTWAIT);
++}
++#endif
++
+ int32_t SystemNative_CreateSocketEventBuffer(int32_t count, SocketEvent** buffer)
+ {
+     if (buffer == NULL || count < 0)
+diff --git a/src/native/libs/System.Native/pal_networking.h b/src/native/libs/System.Native/pal_networking.h
+index c393a3dbad4619be49d6f8e13c6973eee8b1ec56..eff9f3c1050b097b49b8a0a35ced62dd9335f871 100644
+--- a/src/native/libs/System.Native/pal_networking.h
++++ b/src/native/libs/System.Native/pal_networking.h
+@@ -410,6 +410,12 @@ PALEXPORT int32_t SystemNative_CreateSocketEventPort(intptr_t* port);
+ 
+ PALEXPORT int32_t SystemNative_CloseSocketEventPort(intptr_t port);
+ 
++#if defined(TARGET_LIBNX)
++PALEXPORT int32_t SystemNative_CreateSocketBell(void);
++PALEXPORT void SystemNative_RingSocketBell(int32_t bell);
++PALEXPORT void SystemNative_HushSocketBell(int32_t bell);
++#endif
++
+ PALEXPORT int32_t SystemNative_CreateSocketEventBuffer(int32_t count, SocketEvent** buffer);
+ 
+ PALEXPORT int32_t SystemNative_FreeSocketEventBuffer(SocketEvent* buffer);
+diff --git a/src/native/libs/System.Native/pal_process_libnx.c b/src/native/libs/System.Native/pal_process_libnx.c
+index ee94dc1bead8e9ada4d277f6b18de3939176e1c7..f84837d47d955587651cc2ffa8494731199b94aa 100644
+--- a/src/native/libs/System.Native/pal_process_libnx.c
++++ b/src/native/libs/System.Native/pal_process_libnx.c
+@@ -53,14 +53,22 @@ int32_t SystemNative_SetRLimit(RLimitResources resourceType, const RLimit* limit
+     return -1;
+ }
+ 
++// The only process that can be seen is this one, and it cannot be sent a signal.
++#define THIS_PROCESS 1
++
+ int32_t SystemNative_Kill(int32_t pid, int32_t signal)
+ {
++    if (pid == THIS_PROCESS && signal == 0)
++    {
++        return 0;
++    }
++    errno = pid == THIS_PROCESS ? EPERM : ESRCH;
+     return -1;
+ }
+ 
+ int32_t SystemNative_GetPid(void)
+ {
+-    return -1;
++    return THIS_PROCESS;
+ }
+ 
+ int32_t SystemNative_GetSid(int32_t pid)
