@@ -1,0 +1,2428 @@
+diff --git a/src/MonoMod.Core/ICoreDetour.cs b/src/MonoMod.Core/ICoreDetour.cs
+index 7a33bd6e7cee2d3393f4b7e04445a08023232212..d10cd413ba78c595725a7889aeff43ca0e0c9863 100644
+--- a/src/MonoMod.Core/ICoreDetour.cs
++++ b/src/MonoMod.Core/ICoreDetour.cs
+@@ -20,6 +20,21 @@ namespace MonoMod.Core
+         MethodBase Target { get; }
+     }
+ 
++    /// <summary>
++    /// An <see cref="ICoreDetour"/> whose target may be replaced while other threads call its source.
++    /// </summary>
++    [CLSCompliant(true)]
++    public interface ICoreDetourRetargetable : ICoreDetour
++    {
++        /// <summary>
++        /// Replaces the target with a single write. A concurrent call reaches either the old or the new target.
++        /// The caller keeps the old target alive for the calls which are still on their way to it.
++        /// </summary>
++        /// <param name="target">The new target.</param>
++        /// <returns><see langword="false"/>, with nothing changed, if this detour can't be updated in one write.</returns>
++        bool TryRetarget(MethodBase target);
++    }
++
+     /// <summary>
+     /// An <see cref="ICoreDetour"/> that additionally provides <see cref="SourceMethodClone"/>.
+     /// </summary>
+diff --git a/src/MonoMod.Core/Platforms/Architectures/Arm64Arch.cs b/src/MonoMod.Core/Platforms/Architectures/Arm64Arch.cs
+index 9dcf590ddc7f2627b9ee499cfc688717ef93ccdc..a1936c8817daafe9b139a5ea696c02a7217f4663 100644
+--- a/src/MonoMod.Core/Platforms/Architectures/Arm64Arch.cs
++++ b/src/MonoMod.Core/Platforms/Architectures/Arm64Arch.cs
+@@ -357,6 +357,16 @@ namespace MonoMod.Core.Platforms.Architectures
+                 return Size;
+             }
+ 
++            // The branch loads its target from the aligned literal which follows it.
++            public override int GetAtomicRetarget(IntPtr from, IntPtr to, Span<byte> buffer, out int offset)
++            {
++                offset = 8;
++                if (((long)from & 7) != 0)
++                    return 0;
++                Unsafe.WriteUnaligned(ref buffer[0], (ulong)to);
++                return 8;
++            }
++
+             public override bool TryGetRetargetInfo(NativeDetourInfo orig, IntPtr to, int maxSize, out NativeDetourInfo retargetInfo)
+             {
+                 // we can always trivially retarget an abs64 detour (change the absolute constant)
+diff --git a/src/MonoMod.Core/Platforms/Architectures/DetourKindBase.cs b/src/MonoMod.Core/Platforms/Architectures/DetourKindBase.cs
+index 685345ced7310b08316f2a9c927c0fcd5ffb3302..3c0aa7db20395fd1922c671b1f4c3780e066b6ec 100644
+--- a/src/MonoMod.Core/Platforms/Architectures/DetourKindBase.cs
++++ b/src/MonoMod.Core/Platforms/Architectures/DetourKindBase.cs
+@@ -19,6 +19,16 @@ namespace MonoMod.Core.Platforms.Architectures
+             return kind.GetBytes(info.From, info.To, buffer, info.InternalData, out allocHandle);
+         }
+ 
++        /// <summary>
++        /// Gets the one naturally atomic write which replaces the target of a detour in place.
++        /// </summary>
++        /// <returns>The number of bytes to write at <paramref name="offset"/>, or 0 if there is no such write.</returns>
++        public virtual int GetAtomicRetarget(IntPtr from, IntPtr to, Span<byte> buffer, out int offset)
++        {
++            offset = 0;
++            return 0;
++        }
++
+         public abstract bool TryGetRetargetInfo(NativeDetourInfo orig, IntPtr to, int maxSize, out NativeDetourInfo retargetInfo);
+         public static bool TryFindRetargetInfo(NativeDetourInfo info, IntPtr to, int maxSize, out NativeDetourInfo retargetInfo)
+         {
+diff --git a/src/MonoMod.Core/Platforms/PlatformTripleDetourFactory.cs b/src/MonoMod.Core/Platforms/PlatformTripleDetourFactory.cs
+index f850b7d598230a3c01b6a7aaf468c6f0fba12d6a..58dfddf32a2a4c4a351662b66c503e0373c2048c 100644
+--- a/src/MonoMod.Core/Platforms/PlatformTripleDetourFactory.cs
++++ b/src/MonoMod.Core/Platforms/PlatformTripleDetourFactory.cs
+@@ -208,14 +208,15 @@ namespace MonoMod.Core.Platforms
+             #endregion
+         }
+ 
+-        private sealed class Detour : DetourBase, ICoreDetour
++        private sealed class Detour : DetourBase, ICoreDetourRetargetable
+         {
+-            private readonly MethodBase realTarget;
++            private MethodBase realTarget;
+ 
+             private sealed class ManagedDetourBox : DetourBoxBase
+             {
+                 private readonly MethodBase src;
+-                private readonly MethodBase target;
++                // Read and written with Sync held, except before the box is shared.
++                private MethodBase target;
+ 
+                 public ManagedDetourBox(PlatformTriple triple, MethodBase src, MethodBase target) : base(triple)
+                 {
+@@ -224,6 +225,19 @@ namespace MonoMod.Core.Platforms
+                     Detour = null;
+                 }
+ 
++                public bool TryRetarget(MethodBase newTarget, IntPtr to)
++                {
++                    // Sync keeps a concurrent recompilation from copying the previous target.
++                    lock (Sync)
++                    {
++                        // Once the source has several bodies, no single write reaches them all.
++                        if (OldDetours.Count != 0 || Detour is not { } detour || !detour.TryChangeTargetAtomically(to))
++                            return false;
++                        target = newTarget;
++                        return true;
++                    }
++                }
++
+                 public void SubscribeCompileMethod()
+                 {
+                     AddRelatedDetour(src, this);
+@@ -357,12 +371,17 @@ namespace MonoMod.Core.Platforms
+                 {
+                     lock (related)
+                     {
++                        // Emptied and taken out of the dictionary by somebody else, between the search and the lock.
++                        if (!related.IsValid)
++                            return;
+                         related.RelatedDetours.Remove(cmh);
+                         // if we have no related detours for the method, we want to remove it from the dictionary to not keep the method alive if its in a collectible ALC
+                         if (related.RelatedDetours.Count == 0)
+                         {
+                             related.IsValid = false;
+-                            Helpers.Assert(relatedDetours.TryRemove(related.Method, out _));
++                            // This can run in a finalizer, where an exception ends the whole program: never worth it for a bag that is gone.
++                            if (!relatedDetours.TryRemove(related.Method, out _))
++                                MMDbgLog.Warning($"The RelatedDetourBag of method {m} was already gone");
+                         }
+                     }
+                 }
+@@ -395,7 +414,32 @@ namespace MonoMod.Core.Platforms
+ 
+             public MethodBase Source { get; }
+ 
+-            public MethodBase Target { get; }
++            public MethodBase Target { get; private set; }
++
++            public bool TryRetarget(MethodBase target)
++            {
++                Helpers.ThrowIfArgumentNull(target);
++
++                var newTarget = Triple.GetRealDetourTarget(Source, target);
++                var newPin = Triple.PinMethodIfNeeded(newTarget);
++                Triple.Compile(newTarget);
++                var to = Triple.Runtime.GetMethodHandle(newTarget).GetFunctionPointer();
++
++                lock (DetourBox)
++                {
++                    if (!IsApplied || !DetourBox.TryRetarget(newTarget, to))
++                    {
++                        newPin?.Dispose();
++                        return false;
++                    }
++
++                    MMDbgLog.Trace($"Retargeted managed detour from {Source} to {newTarget}, was {realTarget}");
++                    Target = target;
++                    realTarget = newTarget;
++                    Interlocked.Exchange(ref dstPin, newPin)?.Dispose();
++                    return true;
++                }
++            }
+ 
+             // These fields are disposed if needed, just through some more indirections than is typical.
+ #pragma warning disable CA2213 // Disposable fields should be disposed
+diff --git a/src/MonoMod.Core/Platforms/SimpleNativeDetour.cs b/src/MonoMod.Core/Platforms/SimpleNativeDetour.cs
+index 9bf91bf455b8d4ab0f755d3af011840e6bc0dea4..2c31e3b3e851ef1d6b658ba4de29b974dd474815 100644
+--- a/src/MonoMod.Core/Platforms/SimpleNativeDetour.cs
++++ b/src/MonoMod.Core/Platforms/SimpleNativeDetour.cs
+@@ -104,6 +104,27 @@ namespace MonoMod.Core.Platforms
+             }
+         }
+ 
++        /// <summary>
++        /// Changes the target with one atomic write, so that the source may be running on other threads.
++        /// </summary>
++        /// <returns><see langword="false"/>, with nothing changed, if this kind of detour does not allow it.</returns>
++        internal bool TryChangeTargetAtomically(IntPtr newTarget)
++        {
++            CheckDisposed();
++
++            if (detourInfo.InternalKind is not Architectures.DetourKindBase kind)
++                return false;
++            Span<byte> buffer = stackalloc byte[8];
++            var size = kind.GetAtomicRetarget(Source, newTarget, buffer, out var offset);
++            if (size == 0)
++                return false;
++
++            MMDbgLog.Trace($"Retargeting simple detour 0x{Source:x16} => 0x{Destination:x16} to target 0x{newTarget:x16} in place");
++            triple.System.PatchData(PatchTargetKind.Executable, Source + offset, buffer.Slice(0, size), default);
++            detourInfo = detourInfo with { To = newTarget };
++            return true;
++        }
++
+         /// <summary>
+         /// Undoes this detour. After this is called, the object is disposed, and may not be used.
+         /// </summary>
+diff --git a/src/MonoMod.Patcher/InlineRT/MonoModRulesManager.cs b/src/MonoMod.Patcher/InlineRT/MonoModRulesManager.cs
+index b87a1a69f8f1a1d2bbedf3d6c91416cf3923e736..252d21ebb24e9d8c838c6cfddf1a61159b15c20f 100644
+--- a/src/MonoMod.Patcher/InlineRT/MonoModRulesManager.cs
++++ b/src/MonoMod.Patcher/InlineRT/MonoModRulesManager.cs
+@@ -14,7 +14,12 @@ namespace MonoMod.InlineRT
+ 
+         private static readonly Assembly MonoModAsm = typeof(MonoModRulesManager).Assembly;
+ 
+-        private static long PrevID;
++        // Four digits, so that the number can be replaced in a finished assembly.
++        private static long PrevID = 1000;
++        // The rules of the last module that is not itself a patch: Everest applies the same ones to every mod, and making them took half of its time.
++        private static Guid knownRules;
++        private static byte[] knownBytes;
++        private static string knownNumber;
+         private static readonly Dictionary<long, WeakReference> ModderMap = new Dictionary<long, WeakReference>();
+         private static readonly Dictionary<WeakReference, long> IDMap = new Dictionary<WeakReference, long>(new WeakReferenceComparer());
+ 
+@@ -99,6 +104,11 @@ namespace MonoMod.InlineRT
+                 // Don't add scope to Mods, as that'd affect any further patching passes.
+             }
+ 
++            var number = $"[MMILRT, ID:{GetId(self)}]";
++            var shared = !self.Mods.Contains(scope);
++            if (shared && knownBytes != null && knownRules == scope.Mvid && knownNumber.Length == number.Length)
++                return RunRules(ReplaceNumber(knownBytes, knownNumber, number), orig);
++
+             var wrapper = ModuleDefinition.CreateModule(
+                 $"{orig.Module.Name.Substring(0, orig.Module.Name.Length - 4)}.MonoModRules [MMILRT, ID:{GetId(self)}]",
+                 new ModuleParameters()
+@@ -146,12 +156,17 @@ namespace MonoMod.InlineRT
+             // wrapperMod.PatchRefsInType(rulesCecil);
+             wrapperMod.PatchRefs(); // Runs any special passes in-between, f.e. upgrading from pre-split to post-split.
+ 
+-            Assembly asm;
++            byte[] bytes;
+             using (var asmStream = new MemoryStream())
+             {
+                 wrapperMod.Write(asmStream);
+-                asmStream.Seek(0, SeekOrigin.Begin);
+-                asm = ReflectionHelper.Load(asmStream);
++                bytes = asmStream.ToArray();
++            }
++            if (shared)
++            {
++                knownRules = scope.Mvid;
++                knownBytes = bytes;
++                knownNumber = number;
+             }
+ 
+             /*/
+@@ -162,6 +177,26 @@ namespace MonoMod.InlineRT
+ 
+             self.MissingDependencyThrow = missingDependencyThrow;
+ 
++            return RunRules(bytes, orig);
++        }
++
++        // The names of an assembly are plain UTF-8 in it.
++        private static byte[] ReplaceNumber(byte[] bytes, string from, string to)
++        {
++            byte[] result = (byte[])bytes.Clone(), old = System.Text.Encoding.UTF8.GetBytes(from), @new = System.Text.Encoding.UTF8.GetBytes(to);
++            for (var i = 0; i <= result.Length - old.Length; i++)
++            {
++                var same = 0;
++                while (same < old.Length && result[i + same] == old[same]) same++;
++                if (same == old.Length) @new.CopyTo(result, i);
++            }
++            return result;
++        }
++
++        private static Type RunRules(byte[] bytes, TypeDefinition orig)
++        {
++            Assembly asm;
++            using (var stream = new MemoryStream(bytes, 0, bytes.Length, false, true)) asm = ReflectionHelper.Load(stream);
+             Type rules = asm.GetType(orig.FullName);
+             RuntimeHelpers.RunClassConstructor(rules.TypeHandle);
+ 
+diff --git a/src/MonoMod.Patcher/MonoModder.cs b/src/MonoMod.Patcher/MonoModder.cs
+index fb3d2e17eb053a15cb609480aad163c05e8ef359..ed896b03304bf1533125c1c3e9e1cb59a351f081 100644
+--- a/src/MonoMod.Patcher/MonoModder.cs
++++ b/src/MonoMod.Patcher/MonoModder.cs
+@@ -914,6 +914,15 @@ namespace MonoMod
+         }
+ 
+         public virtual IMetadataTokenProvider Relinker(IMetadataTokenProvider mtp, IGenericParameterProvider context)
++        {
++            if (KnownTypes == null || !(mtp is TypeReference type) || type is TypeSpecification || type.IsGenericParameter)
++                return RelinkNew(mtp, context);
++            if (!KnownTypes.TryGetValue(type, out IMetadataTokenProvider known))
++                KnownTypes[type] = known = RelinkNew(type, context);
++            return known;
++        }
++
++        private IMetadataTokenProvider RelinkNew(IMetadataTokenProvider mtp, IGenericParameterProvider context)
+         {
+             try
+             {
+@@ -1801,6 +1810,99 @@ namespace MonoMod
+         #endregion
+ 
+         #region PatchRefs Pass
++        // A mod uses the same few references in thousands of instructions, and what one becomes does not depend on the instruction
++        // as long as nothing in it is generic: work it out once. Only during a pass, nothing is kept after it.
++        private sealed class KnownReference
++        {
++            public IMetadataTokenProvider Relinked;
++            public bool? Resolves;
++            public string TypeName;
++        }
++
++        private sealed class SameObject : IEqualityComparer<object>
++        {
++            bool IEqualityComparer<object>.Equals(object a, object b) => ReferenceEquals(a, b);
++            int IEqualityComparer<object>.GetHashCode(object o) => System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(o);
++        }
++
++        private Dictionary<object, KnownReference> KnownReferences;
++        private Dictionary<object, IMetadataTokenProvider> KnownTypes;
++        private TypeDefinition BaseNamesOf;
++        private readonly HashSet<string> BaseNames = new HashSet<string>();
++
++        private void PatchRefsInTypes(ModuleDefinition mod)
++        {
++            KnownReferences = new Dictionary<object, KnownReference>(new SameObject());
++            KnownTypes = new Dictionary<object, IMetadataTokenProvider>(new SameObject());
++            try
++            {
++                foreach (TypeDefinition type in mod.Types)
++                    PatchRefsInType(type);
++            }
++            finally
++            {
++                KnownReferences = null;
++                KnownTypes = null;
++                BaseNamesOf = null;
++            }
++        }
++
++        private static bool IsPlain(MemberReference member)
++        {
++            if (member is MethodReference method && (method.IsGenericInstance || method.HasGenericParameters))
++                return false;
++            TypeReference type = member as TypeReference ?? member.DeclaringType;
++            if (type == null)
++                return false;
++            for (; type != null; type = type.DeclaringType)
++                if (type is TypeSpecification || type.IsGenericParameter || type.HasGenericParameters || type.Name.IndexOf('`') >= 0)
++                    return false;
++            return true;
++        }
++
++        private KnownReference Known(object operand)
++        {
++            if (KnownReferences == null || !(operand is MemberReference member))
++                return null;
++            if (!KnownReferences.TryGetValue(operand, out KnownReference known))
++                KnownReferences[operand] = known = IsPlain(member) ? new KnownReference() : null;
++            return known;
++        }
++
++        // The same answer as body.IsBaseMethodCall(called), with the names of the base types kept from one instruction to the next.
++        private bool IsBaseMethodCall(MethodBody body, MethodReference called, KnownReference known)
++        {
++            if (KnownReferences == null)
++                return body.IsBaseMethodCall(called);
++            TypeDefinition caller = body.Method.DeclaringType;
++            if (BaseNamesOf != caller)
++            {
++                BaseNamesOf = caller;
++                BaseNames.Clear();
++                try
++                {
++                    TypeDefinition baseType = caller;
++                    while ((baseType = baseType.BaseType?.SafeResolve()) != null)
++                        BaseNames.Add(baseType.GetPatchFullName());
++                }
++                catch
++                {
++                    BaseNames.Add(caller.GetPatchFullName());
++                }
++            }
++            var name = known?.TypeName;
++            if (name == null)
++            {
++                TypeReference type = called.DeclaringType;
++                while (type is TypeSpecification specification)
++                    type = specification.ElementType;
++                name = type.GetPatchFullName();
++                if (known != null)
++                    known.TypeName = name;
++            }
++            return BaseNames.Contains(name);
++        }
++
+         public virtual void PatchRefs()
+         {
+             if (UpgradeMSCORLIB == null)
+@@ -1845,19 +1947,19 @@ namespace MonoMod
+                 }
+             }
+ 
+-            foreach (TypeDefinition type in Module.Types)
+-                PatchRefsInType(type);
++            PatchRefsInTypes(Module);
+         }
+ 
+         public virtual void PatchRefs(ModuleDefinition mod)
+         {
+-            foreach (TypeDefinition type in mod.Types)
+-                PatchRefsInType(type);
++            PatchRefsInTypes(mod);
+         }
+ 
+         public virtual void PatchRefsInType(TypeDefinition type)
+         {
+-            LogVerbose($"[VERBOSE] [PatchRefsInType] Patching refs in {type}");
++            if (LogVerboseEnabled)
++                LogVerbose($"[VERBOSE] [PatchRefsInType] Patching refs in {type}");
++            BaseNamesOf = null;
+ 
+             if (type.BaseType != null)
+                 type.BaseType = type.BaseType.Relink(Relinker, type);
+@@ -1922,7 +2024,8 @@ namespace MonoMod
+ 
+         public virtual void PatchRefsInMethod(MethodDefinition method)
+         {
+-            LogVerbose($"[VERBOSE] [PatchRefsInMethod] Patching refs in {method}");
++            if (LogVerboseEnabled)
++                LogVerbose($"[VERBOSE] [PatchRefsInMethod] Patching refs in {method}");
+ 
+             // Don't foreach when modifying the collection
+             for (var i = 0; i < method.GenericParameters.Count; i++)
+@@ -1980,17 +2083,23 @@ namespace MonoMod
+ 
+                 // Before relinking, check for an existing forced call opcode mapping.
+                 OpCode forceCall = default;
+-                var hasForceCall = operand is MethodReference && (
++                var hasForceCall = ForceCallMap.Count != 0 && operand is MethodReference && (
+                     ForceCallMap.TryGetValue((operand as MethodReference).GetID(), out forceCall) ||
+                     ForceCallMap.TryGetValue((operand as MethodReference).GetID(simple: true), out forceCall)
+                 );
+ 
+                 // General relinking
++                KnownReference known = null;
+                 if (!(operand is ParameterDefinition) && operand is IMetadataTokenProvider)
+-                    operand = ((IMetadataTokenProvider)operand).Relink(Relinker, method);
++                {
++                    known = Known(operand);
++                    operand = known?.Relinked ?? ((IMetadataTokenProvider)operand).Relink(Relinker, method);
++                    if (known != null)
++                        known.Relinked = (IMetadataTokenProvider)operand;
++                }
+ 
+                 // Check again after relinking.
+-                if (!hasForceCall && operand is MethodReference)
++                if (!hasForceCall && ForceCallMap.Count != 0 && operand is MethodReference)
+                 {
+                     var hasForceCallRelinked =
+                         ForceCallMap.TryGetValue((operand as MethodReference).GetID(), out OpCode forceCallRelinked) ||
+@@ -2014,6 +2123,7 @@ namespace MonoMod
+                     // ((MethodReference) operand).Name = method.GetOriginalName();
+                     // Above could be enough, but what about the metadata token?
+                     operand = method.DeclaringType.FindMethod(method.GetID(name: method.GetOriginalName()));
++                    known = null;
+                 }
+ 
+                 // .ctor -> static method reference fix: newobj -> call
+@@ -2074,9 +2184,14 @@ namespace MonoMod
+                     {
+                         instr.OpCode = forceCall;
+                     }
+-                    else if ((operand as MethodReference)?.SafeResolve() != null && !body.IsBaseMethodCall(operand as MethodReference))
++                    else
+                     {
+-                        instr.OpCode = ((MethodReference)operand).IsCallvirt() ? OpCodes.Callvirt : OpCodes.Call;
++                        var called = (MethodReference)operand;
++                        var resolves = known?.Resolves ?? called?.SafeResolve() != null;
++                        if (known != null)
++                            known.Resolves = resolves;
++                        if (resolves && !IsBaseMethodCall(body, called, known))
++                            instr.OpCode = called.IsCallvirt() ? OpCodes.Callvirt : OpCodes.Call;
+                     }
+                 }
+ 
+diff --git a/src/MonoMod.RuntimeDetour/DetourManager.Kept.cs b/src/MonoMod.RuntimeDetour/DetourManager.Kept.cs
+new file mode 100644
+index 0000000000000000000000000000000000000000..7059f1d2d77f1cf766b042ee4eb10df66971f750
+--- /dev/null
++++ b/src/MonoMod.RuntimeDetour/DetourManager.Kept.cs
+@@ -0,0 +1,185 @@
++using Mono.Cecil;
++using Mono.Cecil.Cil;
++using MonoMod.Cil;
++using MonoMod.Utils;
++using System;
++using System.Collections.Generic;
++using System.Reflection;
++
++namespace MonoMod.RuntimeDetour
++{
++    public static partial class DetourManager
++    {
++        /// <summary>
++        /// Mods put the same IL hooks on the same methods each time a map is entered, and take them off when it is left. From now on, when the
++        /// code that comes out is exactly that of a method that was made before, that method is used again instead of compiling the same once more.
++        /// </summary>
++        public static bool KeepBodies { get; set; }
++
++        /// <summary>How many methods did not have to be compiled again.</summary>
++        public static int BodiesReused => bodiesReused;
++        private static int bodiesReused;
++
++        private sealed class KeptBody
++        {
++            // What a branch goes to, a variable or a parameter: another object in each copy of a method.
++            private readonly record struct Place(char Kind, int Index);
++            // What a hook put in a reference cell, whose number is another one each time.
++            private sealed class Held
++            {
++                public Delegate Function = null!;
++            }
++            private static readonly object SecondNumber = new();
++
++            private const int Most = 6;
++
++            private readonly OpCode[] codes;
++            private readonly object?[] operands;
++            private readonly TypeReference[] variables;
++            private readonly object?[] handlers;
++            private readonly bool initLocals;
++            private MethodInfo? method;
++
++            private KeptBody(Mono.Cecil.Cil.MethodBody body, Dictionary<Instruction, int> places)
++            {
++                var instructions = body.Instructions;
++                codes = new OpCode[instructions.Count];
++                operands = new object?[instructions.Count];
++                for (var i = 0; i < codes.Length; i++)
++                {
++                    codes[i] = instructions[i].OpCode;
++                    operands[i] = instructions[i].Operand switch
++                    {
++                        Instruction to => new Place('i', places[to]),
++                        Instruction[] to => Array.ConvertAll(to, one => new Place('i', places[one])),
++                        ILLabel to => new Place('i', places[to.Target!]),
++                        ILLabel[] to => Array.ConvertAll(to, one => new Place('i', places[one.Target!])),
++                        VariableDefinition variable => new Place('v', variable.Index),
++                        ParameterDefinition parameter => new Place('p', body.Method.Parameters.IndexOf(parameter)),
++                        var other => other,
++                    };
++                    if (i > 1 && operands[i] is MethodReference called && called.Name.StartsWith("GetValue", StringComparison.Ordinal)
++                        && called.DeclaringType.FullName == "MonoMod.Utils.DynamicReferenceManager"
++                        && codes[i - 2] == OpCodes.Ldc_I4 && codes[i - 1] == OpCodes.Ldc_I4 && operands[i - 2] is int index && operands[i - 1] is int hash)
++                    {
++                        // Anything else than a function could be changed later in the cell of one method and not in the other.
++                        if (DynamicReferenceManager.GetValue(new DynamicReferenceCell(index, hash)) is not Delegate function)
++                            throw new InvalidOperationException();
++                        operands[i - 2] = new Held { Function = function };
++                        operands[i - 1] = SecondNumber;
++                    }
++                }
++
++                variables = new TypeReference[body.Variables.Count];
++                for (var i = 0; i < variables.Length; i++)
++                    variables[i] = body.Variables[i].VariableType;
++
++                var all = new List<object?>();
++                foreach (var handler in body.ExceptionHandlers)
++                {
++                    all.Add((int)handler.HandlerType);
++                    all.Add(handler.CatchType);
++                    foreach (var place in new[] { handler.TryStart, handler.TryEnd, handler.FilterStart, handler.HandlerStart, handler.HandlerEnd })
++                        all.Add(place is null ? null : new Place('i', places[place]));
++                }
++                handlers = all.ToArray();
++                initLocals = body.InitLocals;
++            }
++
++            /// <summary>Null when there is something in it that is not understood here: it is compiled as usual.</summary>
++            public static KeptBody? Read(MethodDefinition definition)
++            {
++                try
++                {
++                    var instructions = definition.Body.Instructions;
++                    var places = new Dictionary<Instruction, int>(instructions.Count);
++                    for (var i = 0; i < instructions.Count; i++)
++                        places.Add(instructions[i], i);
++                    return new KeptBody(definition.Body, places);
++                }
++                catch (Exception e) when (e is ArgumentException or KeyNotFoundException or NullReferenceException or InvalidOperationException)
++                {
++                    return null;
++                }
++            }
++
++            /// <summary>The method that was made from the same code, if it is still known.</summary>
++            public MethodInfo? Find(List<KeptBody> known)
++            {
++                for (var i = 0; i < known.Count; i++)
++                {
++                    var one = known[i];
++                    if (!Same(one, false))
++                        continue;
++                    known.RemoveAt(i);
++                    known.Add(one); // The one that was used last goes away last.
++                    return one.method;
++                }
++                return null;
++            }
++
++            public void Keep(List<KeptBody> known, MethodInfo made)
++            {
++                method = made;
++                // The same hooks on other objects, those of the map that was left: it will not come back, and must not keep them in memory.
++                known.RemoveAll(one => Same(one, true));
++                if (known.Count >= Most)
++                    known.RemoveAt(0);
++                known.Add(this);
++            }
++
++            private bool Same(KeptBody other, bool anyTarget)
++            {
++                if (codes.Length != other.codes.Length || variables.Length != other.variables.Length || handlers.Length != other.handlers.Length || initLocals != other.initLocals)
++                    return false;
++                for (var i = 0; i < codes.Length; i++)
++                    if (codes[i] != other.codes[i])
++                        return false;
++                for (var i = 0; i < variables.Length; i++)
++                    if (!Same(variables[i], other.variables[i], false))
++                        return false;
++                for (var i = 0; i < handlers.Length; i++)
++                    if (!Same(handlers[i], other.handlers[i], false))
++                        return false;
++                for (var i = 0; i < operands.Length; i++)
++                    if (!Same(operands[i], other.operands[i], anyTarget))
++                        return false;
++                return true;
++            }
++
++            private static bool Same(object? one, object? other, bool anyTarget)
++            {
++                if (ReferenceEquals(one, other))
++                    return true;
++                if (one is null || other is null || one.GetType() != other.GetType())
++                    return false;
++                switch (one)
++                {
++                    case Held held:
++                        var function = ((Held)other).Function;
++                        return held.Function.Equals(function) || anyTarget && held.Function.GetType() == function.GetType() && held.Function.Method.Equals(function.Method);
++                    case MemberReference member:
++                        // Most of them come from the method without hooks, and are the same object.
++                        if (member.Name != ((MemberReference)other).Name)
++                            return false;
++                        try
++                        {
++                            return member.ResolveReflection().Equals(((MemberReference)other).ResolveReflection());
++                        }
++                        catch (Exception)
++                        {
++                            return false;
++                        }
++                    case Place[] places:
++                        return places.AsSpan().SequenceEqual((Place[])other);
++                    case float number:
++                        return BitConverter.ToInt32(BitConverter.GetBytes(number), 0) == BitConverter.ToInt32(BitConverter.GetBytes((float)other), 0);
++                    case double number:
++                        return BitConverter.DoubleToInt64Bits(number) == BitConverter.DoubleToInt64Bits((double)other);
++                    default:
++                        return one.Equals(other);
++                }
++            }
++        }
++    }
++}
+diff --git a/src/MonoMod.RuntimeDetour/DetourManager.Managed.cs b/src/MonoMod.RuntimeDetour/DetourManager.Managed.cs
+index 834e2a62c41b7c2e8222a30c62779f948903c2a8..851624d0fac9a485bea2478ea52102be0f8f9d54 100644
+--- a/src/MonoMod.RuntimeDetour/DetourManager.Managed.cs
++++ b/src/MonoMod.RuntimeDetour/DetourManager.Managed.cs
+@@ -9,12 +9,101 @@ using System;
+ using System.Collections.Concurrent;
+ using System.Collections.Generic;
+ using System.Reflection;
++using System.Runtime.CompilerServices;
+ using System.Threading;
++using Emit = System.Reflection.Emit;
+ 
+ namespace MonoMod.RuntimeDetour
+ {
+     public static partial class DetourManager
+     {
++        #region Direct links
++        // The usual chain is entered through a SyncProxy which counts the calls in progress, and a change waits
++        // until there are none. That costs two interlocked operations and a finally block on every hooked call.
++        // With direct links a call only follows jumps: source -> root trampoline -> first hook -> its trampoline -> ...
++        //  - Every link of a chain is a trampoline, whose target is replaced with a single atomic write.
++        //    The source always jumps to the root trampoline, even if it gets recompiled or loses all of its hooks.
++        //  - A chain is updated from its end, so a concurrent call always finds its way to the original method.
++        //  - A removed hook keeps its last link: calls which are already in it can still finish.
++        //  - What a generated method needs is released once the GC finds that no thread runs it and nothing refers to it.
++        // The switch also turns them on somewhere else, for the tests.
++        internal static readonly bool DirectLinks = PlatformDetection.Runtime == RuntimeKind.CoreCLR
++            && DynamicMethodDefinition.IsDynamicILAvailable
++            && (Switches.TryGetSwitchEnabled("DirectHooks", out var directHooks) ? directHooks : PlatformDetection.OS == OSKind.Libnx);
++
++        private static readonly ConditionalWeakTable<object, object> usedBy = new();
++        // Methods which are not dynamic can't be tracked: keep what they use.
++        private static readonly ConcurrentQueue<object> usedForever = new();
++
++        /// <summary>Keeps <paramref name="data"/> alive for as long as <paramref name="method"/> may run.</summary>
++        internal static void KeepWhileUsed(MethodInfo method, object data)
++        {
++            if (method is Emit.DynamicMethod)
++                usedBy.Add(method, data);
++            else
++                usedForever.Enqueue(data);
++        }
++
++        // The objects used by the proxy of a disposed hook.
++        private sealed class ProxyData
++        {
++            private readonly DataScope<DynamicReferenceCell> scope;
++            public ProxyData(DataScope<DynamicReferenceCell> scope) => this.scope = scope;
++            ~ProxyData() => scope.Dispose();
++        }
++
++        // The trampoline of a disposed hook. It can be used again once its orig delegate is gone.
++        private sealed class RetiredTrampoline
++        {
++            private readonly IDisposable trampoline;
++            private readonly ICoreDetour? link;
++            public RetiredTrampoline(IDisposable trampoline, ICoreDetour? link)
++            {
++                this.trampoline = trampoline;
++                this.link = link;
++            }
++            ~RetiredTrampoline() => retiredTrampolines.Enqueue(this);
++
++            public void Recycle()
++            {
++                link?.Dispose();
++                trampoline.Dispose();
++            }
++        }
++
++        private static readonly ConcurrentQueue<RetiredTrampoline> retiredTrampolines = new();
++
++        internal static void RecycleTrampolines()
++        {
++            while (retiredTrampolines.TryDequeue(out var retired))
++                retired.Recycle();
++        }
++
++        /// <summary>Releases what a hook used, once the calls in progress can't need it anymore.</summary>
++        internal static void ReleaseHook(SingleManagedDetourState detour, DataScope<DynamicReferenceCell> scope,
++            IDisposable trampoline, Delegate? invokeNext)
++        {
++            var link = Interlocked.Exchange(ref detour.Link, null);
++            var retired = new RetiredTrampoline(trampoline, link);
++            if (invokeNext is not null)
++            {
++                usedBy.Add(invokeNext, retired);
++            }
++            else
++            {
++                // nothing can call this trampoline
++                GC.SuppressFinalize(retired);
++                retired.Recycle();
++            }
++            if (detour.InvokeTarget != detour.PublicTarget)
++            {
++                KeepWhileUsed(detour.InvokeTarget, new ProxyData(scope));
++                // a disposed hook may be kept around for long
++                detour.InvokeTarget = detour.PublicTarget;
++            }
++        }
++        #endregion
++
+         #region Detour chain
+         internal abstract class ManagedChainNode
+         {
+@@ -27,7 +116,7 @@ namespace MonoMod.RuntimeDetour
+             public virtual bool DetourToFallback => true;
+ 
+             private MethodBase? lastTarget;
+-            private ICoreDetour? trampolineDetour;
++            private protected ICoreDetour? trampolineDetour;
+             private bool hasStolenTrampoline;
+ 
+             public bool IsApplied { get; private set; }
+@@ -57,6 +146,20 @@ namespace MonoMod.RuntimeDetour
+                     return;
+                 }
+ 
++                if (DirectLinks)
++                {
++                    Helpers.Assert(to is not null);
++                    if (trampolineDetour is not ICoreDetourRetargetable link || !link.TryRetarget(to))
++                    {
++                        // Usually its first target, and nothing calls it yet.
++                        UndoTrampolineDetour();
++                        trampolineDetour = DetourFactory.Default.CreateDetour(NextTrampoline, to, applyByDefault: true);
++                    }
++                    lastTarget = to;
++                    IsApplied = true;
++                    return;
++                }
++
+                 UndoTrampolineDetour();
+ 
+                 if (to is not null)
+@@ -68,9 +171,9 @@ namespace MonoMod.RuntimeDetour
+                 IsApplied = true;
+             }
+ 
+-            public void Remove()
++            public virtual void Remove()
+             {
+-                if (!hasStolenTrampoline)
++                if (!DirectLinks && !hasStolenTrampoline)
+                 {
+                     UndoTrampolineDetour();
+                 }
+@@ -109,10 +212,22 @@ namespace MonoMod.RuntimeDetour
+             public ManagedDetourChainNode(SingleManagedDetourState detour)
+             {
+                 Detour = detour;
++                // left there if this hook was applied before
++                trampolineDetour = Interlocked.Exchange(ref detour.Link, null);
+             }
+ 
+             public readonly SingleManagedDetourState Detour;
+ 
++            public override void Remove()
++            {
++                base.Remove();
++                if (DirectLinks)
++                {
++                    Detour.Link = trampolineDetour;
++                    trampolineDetour = null;
++                }
++            }
++
+             public override MethodBase Entry => Detour.InvokeTarget;
+             public override MethodBase NextTrampoline => Detour.NextTrampoline.TrampolineMethod;
+             public override DetourConfig? Config => Detour.Config;
+@@ -139,7 +254,18 @@ namespace MonoMod.RuntimeDetour
+                 Volatile.Write(ref HasStolenTrampolines, 1);
+             }
+ 
++            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+             public void ReturnStolenTrampolines()
++            {
++                // This runs after the final active call to every hooked method.
++                // Only a hook edited from within its own call has work to do here.
++                // Pair the read with the write in StealTrampoline. A later steal
++                // has its own active call and will check again on return.
++                if (Volatile.Read(ref HasStolenTrampolines) != 0)
++                    DrainStolenTrampolines();
++            }
++
++            private void DrainStolenTrampolines()
+             {
+                 if (Interlocked.CompareExchange(ref HasStolenTrampolines, 0, 1) != 1)
+                 {
+@@ -178,6 +304,16 @@ namespace MonoMod.RuntimeDetour
+                 Entry = method;
+                 NextTrampoline = TrampolinePool.Rent(Sig);
+ 
++                if (DirectLinks)
++                    return;
++
++                if (TrampolinePool.CreateTemplate(Sig, DebugFormatter.Format($"SyncProxy<{Entry}>")) is { } proxy)
++                {
++                    syncProxyRefScope = EmitSyncProxy(proxy);
++                    SyncInfo.SyncProxy = proxy;
++                    return;
++                }
++
+                 DataScope<DynamicReferenceCell> refScope = default;
+                 SyncInfo.SyncProxy = GenerateSyncProxy(DebugFormatter.Format($"{Entry}"), Sig,
+                     (method, il) => refScope = il.EmitNewTypedReference(SyncInfo, out _),
+@@ -199,6 +335,55 @@ namespace MonoMod.RuntimeDetour
+                 syncProxyRefScope = refScope;
+             }
+ 
++            // The managed form of GenerateSyncProxy, including the wait/retry protocol
++            // and the finally that returns stolen trampolines on the last active call.
++            private DataScope<DynamicReferenceCell> EmitSyncProxy(Emit.DynamicMethod proxy)
++            {
++                var il = proxy.GetILGenerator();
++                var info = il.DeclareLocal(typeof(ManagedDetourSyncInfo));
++                var result = Sig.ReturnType == typeof(void) ? null : il.DeclareLocal(Sig.ReturnType);
++                var retry = il.DefineLabel();
++                var ready = il.DefineLabel();
++                var done = il.DefineLabel();
++                var scope = il.EmitNewTypedReference(SyncInfo, out _);
++                il.Emit(Emit.OpCodes.Stloc, info);
++                il.MarkLabel(retry);
++                il.Emit(Emit.OpCodes.Ldloc, info);
++                il.Emit(Emit.OpCodes.Ldflda, DetourSyncInfo_ActiveCalls);
++                il.Emit(Emit.OpCodes.Call, Interlocked_Increment);
++                il.Emit(Emit.OpCodes.Pop);
++                il.Emit(Emit.OpCodes.Ldloc, info);
++                il.Emit(Emit.OpCodes.Volatile);
++                il.Emit(Emit.OpCodes.Ldfld, DetourSyncInfo_UpdatingThread);
++                il.Emit(Emit.OpCodes.Ldc_I4_M1);
++                il.Emit(Emit.OpCodes.Beq_S, ready);
++                il.Emit(Emit.OpCodes.Ldloc, info);
++                il.Emit(Emit.OpCodes.Call, DetourSyncInfo_WaitForChainUpdate);
++                il.Emit(Emit.OpCodes.Brfalse_S, retry);
++                il.MarkLabel(ready);
++                il.Emit(Emit.OpCodes.Nop);
++
++                il.BeginExceptionBlock();
++                for (var i = 0; i < Sig.ParameterCount; i++)
++                    il.Emit(Emit.OpCodes.Ldarg, (short)i);
++                il.Emit(Emit.OpCodes.Call, (MethodInfo)NextTrampoline);
++                if (result is not null)
++                    il.Emit(Emit.OpCodes.Stloc, result);
++                il.BeginFinallyBlock();
++                il.Emit(Emit.OpCodes.Ldloc, info);
++                il.Emit(Emit.OpCodes.Ldflda, DetourSyncInfo_ActiveCalls);
++                il.Emit(Emit.OpCodes.Call, Interlocked_Decrement);
++                il.Emit(Emit.OpCodes.Brtrue_S, done);
++                il.Emit(Emit.OpCodes.Ldloc, info);
++                il.Emit(Emit.OpCodes.Call, ManagedDetourSyncInfo_ReturnStolenTrampolines);
++                il.MarkLabel(done);
++                il.EndExceptionBlock();
++                if (result is not null)
++                    il.Emit(Emit.OpCodes.Ldloc, result);
++                il.Emit(Emit.OpCodes.Ret);
++                return scope;
++            }
++
+             private ICoreDetour? syncDetour;
+ 
+             public override void UpdateDetour(IDetourFactory factory, MethodBase fallback)
+@@ -209,6 +394,10 @@ namespace MonoMod.RuntimeDetour
+ 
+                 if (!HasILHook && Next is null && syncDetour.IsApplied)
+                 {
++                    // calls may be anywhere in the chain: keep going through it, to the clone
++                    if (DirectLinks)
++                        return;
++
+                     syncDetour.Undo();
+                     syncDetour.Dispose();
+                     syncDetour = null;
+@@ -221,12 +410,22 @@ namespace MonoMod.RuntimeDetour
+ 
+             private MethodInfo? sourceClone;
+             private DynamicMethodDefinition? sourceCloneIl;
++            private bool directClone;
++
++            // Plain hooks only need a callable clone. Pay for Cecil on the first
++            // IL hook, without treating a factory's opaque clone as editable.
++            public DynamicMethodDefinition? GetOriginalIL()
++            {
++                if (directClone)
++                    sourceCloneIl ??= new DynamicMethodDefinition(Entry);
++                return sourceCloneIl;
++            }
+ 
+             public void PrepareDetour(IDetourFactory factory, out MethodInfo sourceClone, out DynamicMethodDefinition? sourceCloneIl)
+             {
+                 if (syncDetour is null)
+                 {
+-                    var detour = syncDetour = factory.CreateDetour(new(Entry, SyncInfo.SyncProxy!)
++                    var detour = syncDetour = factory.CreateDetour(new(Entry, DirectLinks ? NextTrampoline : SyncInfo.SyncProxy!)
+                     {
+                         ApplyByDefault = false,
+                         CreateSourceCloneIfNotILClone = true,
+@@ -235,6 +434,7 @@ namespace MonoMod.RuntimeDetour
+                     if (detour is ICoreDetourWithClone { SourceMethodClone: { } clone } detourWithClone)
+                     {
+                         // if a clone was created here, then it's not an IL-copy, and we have no choice but to throw away the old one.
++                        directClone = false;
+                         sourceClone = this.sourceClone = clone;
+ 
+                         this.sourceCloneIl?.Dispose();
+@@ -244,6 +444,21 @@ namespace MonoMod.RuntimeDetour
+                     {
+                         // need to manually create the source clone
+                         // we only do this if we don't already have one though, because we don't want to re-copy the IL body
++#if NET8_0_OR_GREATER
++                        if (this.sourceClone is null && PlatformDetection.OS == OSKind.Libnx
++                            && ReferenceEquals(factory, DetourFactory.Default)
++                            && OriginalMethodClone.TryCreate(Entry, Sig) is { } original)
++                        {
++                            directClone = true;
++                            this.sourceClone = original;
++                        }
++#endif
++                        if (directClone)
++                        {
++                            sourceClone = this.sourceClone!;
++                            sourceCloneIl = this.sourceCloneIl;
++                            return;
++                        }
+                         sourceCloneIl = this.sourceCloneIl ??= new DynamicMethodDefinition(Entry);
+                         sourceClone = this.sourceClone ??= sourceCloneIl.Generate();
+                     }
+@@ -278,7 +493,9 @@ namespace MonoMod.RuntimeDetour
+             public void Remove()
+             {
+                 IsApplied = false;
+-                LastContext?.Dispose();
++                // with direct links, the methods made with it keep it as long as they need it
++                if (!DirectLinks)
++                    LastContext?.Dispose();
+             }
+         }
+         #endregion
+@@ -337,7 +554,8 @@ namespace MonoMod.RuntimeDetour
+                     }
+ 
+                     PrepareEndOfChain(detour.Factory);
+-                    UpdateChain(detour.Factory, out _);
++                    if (!Defer(detour.Factory, cnode))
++                        UpdateChain(detour.Factory, out _);
+                 }
+                 finally
+                 {
+@@ -431,6 +649,9 @@ namespace MonoMod.RuntimeDetour
+             {
+                 ILHookEntry entry;
+                 var lockTaken = false;
++                var defer = false;
++                // Hooks without a config always go last, in the order they are added.
++                var last = true;
+                 try
+                 {
+                     if (takeLock)
+@@ -448,6 +669,7 @@ namespace MonoMod.RuntimeDetour
+                         ilhookGraph.Insert(graphNode);
+ 
+                         ilhook.ManagerData = graphNode;
++                        last = noConfigIlhooks.Count == 0 && listNode.Next is null;
+                     }
+                     else
+                     {
+@@ -458,7 +680,20 @@ namespace MonoMod.RuntimeDetour
+                     try
+                     {
+                         PrepareEndOfChain(ilhook.Factory);
+-                        UpdateEndOfChain();
++                        if (!last && TryOutOfOrder(entry))
++                        {
++                            defer = Defer(ilhook.Factory);
++                            Helpers.Assert(defer);
++                        }
++                        else
++                        {
++                            ApplyManipulators(last ? entry : null);
++                            defer = Defer(ilhook.Factory);
++                        }
++                        if (defer && ilhook.ManagerData is DepGraphNode<ILHookEntry> added)
++                            deferredNodes.Add(added);
++                        if (!defer)
++                            GenerateEndOfChain();
+                     }
+                     catch
+                     {
+@@ -474,12 +709,18 @@ namespace MonoMod.RuntimeDetour
+                             default:
+                                 throw new NotSupportedException("bad managerdata?");
+                         }
+-                        UpdateEndOfChain();
++                        if (deferred)
++                            ApplyManipulators();
++                        else
++                            UpdateEndOfChain();
+                         throw;
+                     }
+ 
+-                    UpdateChain(ilhook.Factory, out _);
+-                    CleanILContexts();
++                    if (!defer)
++                    {
++                        UpdateChain(ilhook.Factory, out _);
++                        CleanILContexts();
++                    }
+                 }
+                 finally
+                 {
+@@ -533,6 +774,8 @@ namespace MonoMod.RuntimeDetour
+             {
+                 ilhookGraph.Remove(node);
+                 PrepareEndOfChain(ilhook.Factory);
++                if (DeferRemoval(ilhook.Factory, node.ListNode.ChainNode))
++                    return;
+                 UpdateEndOfChain();
+                 UpdateChain(ilhook.Factory, out _);
+                 CleanILContexts();
+@@ -543,6 +786,8 @@ namespace MonoMod.RuntimeDetour
+             {
+                 noConfigIlhooks.Remove(node);
+                 PrepareEndOfChain(ilhook.Factory);
++                if (DeferRemoval(ilhook.Factory, node))
++                    return;
+                 UpdateEndOfChain();
+                 UpdateChain(ilhook.Factory, out _);
+                 CleanILContexts();
+@@ -555,53 +800,377 @@ namespace MonoMod.RuntimeDetour
+                 EndOfChain ??= SourceClone;
+             }
+ 
+-            private void UpdateEndOfChain()
++            // The IL with every current hook applied in order, so that one more hook at the end
++            // does not run all the previous manipulators again.
++            private DynamicMethodDefinition? hookedIl;
++            private DynamicMethodDefinition? hookedIlSource;
++            // EndOfChain does not match hookedIl yet.
++            private bool endOfChainOutdated;
++            // From this many IL hooks on, hookedIl is worth its memory: maps add a few hooks to the same methods each time they load.
++            private const int KeepFrom = 4;
++            // IL hooks were removed while changes are deferred: the manipulators run once more for all of them, on the thread that applies the changes.
++            private bool replayNeeded;
++            // The hooks with a config that were added while changes are deferred.
++            private readonly List<DepGraphNode<ILHookEntry>> deferredNodes = new();
++            private readonly List<ILHookEntry> removedIlhooks = new();
++            private bool deferred;
++            private IDetourFactory? deferredFactory;
++
++            /// <summary>
++            /// Adding a hook that does not go last runs every manipulator again, and mods often add dozens of them to the same method.
++            /// While changes are deferred, only run the new one, now as its mod expects. The right order follows once, when the changes are applied.
++            /// </summary>
++            private bool TryOutOfOrder(ILHookEntry entry)
++            {
++                if (hookedIl is null || !ReferenceEquals(hookedIlSource, SourceCloneIl) || deferFilter is not { } filter || !filter(Source))
++                    return false;
++                try
++                {
++                    InvokeManipulator(entry, hookedIl.Definition!);
++                }
++                catch (Exception)
++                {
++                    // It may not expect what the later hooks changed: give it the code it would really get.
++                    Interlocked.Exchange(ref hookedIl, null)?.Dispose();
++                    return false;
++                }
++                endOfChainOutdated = true;
++                replayNeeded = true;
++                return true;
++            }
++
++            private bool DeferRemoval(IDetourFactory factory, ILHookEntry entry)
++            {
++                if (!Defer(factory))
++                    return false;
++                Interlocked.Exchange(ref hookedIl, null)?.Dispose();
++                endOfChainOutdated = true;
++                replayNeeded = true;
++                // The method still uses it until the changes are applied.
++                removedIlhooks.Add(entry);
++                entry.IsApplied = false;
++                return true;
++            }
++
++            /// <summary>Runs the manipulators again if hooks were removed. A failure is found again, and handled, by ApplyDeferred.</summary>
++            internal void ReplayDeferred()
++            {
++                var lockTaken = false;
++                try
++                {
++                    detourLock.Enter(ref lockTaken);
++                    if (deferred && replayNeeded)
++                        ApplyManipulators();
++                }
++                finally
++                {
++                    if (lockTaken)
++                        detourLock.Exit(true);
++                }
++            }
++
++            private void UpdateEndOfChain(ILHookEntry? appended = null)
++            {
++                ApplyManipulators(appended);
++                GenerateEndOfChain();
++            }
++
++            private void ApplyManipulators(ILHookEntry? appended = null)
+             {
+                 Helpers.Assert(SourceClone is not null);
+ 
++                var previous = Interlocked.Exchange(ref hookedIl, null);
++                endOfChainOutdated = true;
++
+                 if (noConfigIlhooks.Count == 0 && ilhookGraph.ListHead is null)
+                 {
++                    replayNeeded = false;
++                    previous?.Dispose();
+                     detourList.HasILHook = false;
+-                    EndOfChain = SourceClone;
+                     return;
+                 }
+ 
++                SourceCloneIl ??= detourList.GetOriginalIL();
+                 if (SourceCloneIl is null)
+                 {
++                    previous?.Dispose();
+                     throw new InvalidOperationException("Target method cannot be ILHooked");
+                 }
+ 
+                 detourList.HasILHook = true;
+ 
+-                using var dmd = new DynamicMethodDefinition(SourceCloneIl);
++                var extend = previous is not null && appended is not null && ReferenceEquals(hookedIlSource, SourceCloneIl);
++                if (!extend)
++                    previous?.Dispose();
++                var dmd = extend ? previous! : new DynamicMethodDefinition(SourceCloneIl);
++                try
++                {
++                    var def = dmd.Definition!;
++                    if (extend)
++                    {
++                        InvokeManipulator(appended!, def);
++                    }
++                    else
++                    {
++                        var cur = ilhookGraph.ListHead;
++                        while (cur is not null)
++                        {
++                            InvokeManipulator(cur.ChainNode, def);
++                            cur = cur.Next;
++                        }
++
++                        foreach (var node in noConfigIlhooks)
++                        {
++                            InvokeManipulator(node, def);
++                        }
++                    }
++                }
++                catch
++                {
++                    dmd.Dispose();
++                    throw;
++                }
++
++                hookedIlSource = SourceCloneIl;
++                hookedIl = dmd;
++                if (!extend)
++                    replayNeeded = false;
++            }
+ 
+-                var def = dmd.Definition!;
+-                var cur = ilhookGraph.ListHead;
+-                while (cur is not null)
++            private List<KeptBody>? keptBodies;
++
++            private void GenerateEndOfChain()
++            {
++                if (!endOfChainOutdated)
++                    return;
++
++                if (replayNeeded)
++                    ApplyManipulators();
++
++                if (hookedIl is null)
+                 {
+-                    InvokeManipulator(cur.ChainNode, def);
+-                    cur = cur.Next;
++                    EndOfChain = SourceClone;
++                    endOfChainOutdated = false;
++                    return;
+                 }
+ 
++                try
++                {
++                    var body = DirectLinks && KeepBodies ? KeptBody.Read(hookedIl.Definition!) : null;
++                    var eoc = body?.Find(keptBodies ??= new());
++                    if (eoc is null)
++                    {
++                        eoc = hookedIl.Generate();
++
++                        // compile the method in-band to throw for invalid code here
++                        PlatformTriple.Current.Compile(eoc);
++
++                        if (DirectLinks)
++                            KeepWhileUsed(eoc, CurrentContexts());
++                        body?.Keep(keptBodies!, eoc);
++                    }
++                    else
++                    {
++                        Interlocked.Increment(ref bodiesReused);
++                    }
++
++                    // don't set EndOfChain until after the method successfully compiles, to ensure some semblance of consistenfy
++                    Thread.MemoryBarrier();
++                    EndOfChain = eoc;
++                    endOfChainOutdated = false;
++
++                    // Only worth its memory while more hooks are on their way, or when many would have to run again.
++                    if (deferFilter is null && !Many())
++                        Interlocked.Exchange(ref hookedIl, null)?.Dispose();
++                }
++                catch
++                {
++                    Interlocked.Exchange(ref hookedIl, null)?.Dispose();
++                    throw;
++                }
++            }
++
++            private bool Many()
++            {
++                var count = noConfigIlhooks.Count;
++                for (var cur = ilhookGraph.ListHead; cur is not null && count < KeepFrom; cur = cur.Next)
++                    count++;
++                return count >= KeepFrom;
++            }
++
++            private List<ILContext> CurrentContexts()
++            {
++                var contexts = new List<ILContext>();
++                for (var cur = ilhookGraph.ListHead; cur is not null; cur = cur.Next)
++                {
++                    if (cur.ChainNode.CurrentContext is { } context)
++                        contexts.Add(context);
++                }
+                 foreach (var node in noConfigIlhooks)
+                 {
+-                    InvokeManipulator(node, def);
++                    if (node.CurrentContext is { } context)
++                        contexts.Add(context);
+                 }
++                return contexts;
++            }
+ 
+-                var eoc = dmd.Generate();
++            /// <summary>Whether this change waits for ApplyDeferredUpdates.</summary>
++            private bool Defer(IDetourFactory factory, ManagedDetourChainNode? added = null)
++            {
++                if (deferFilter is not { } filter || !filter(Source))
++                    return false;
++                deferredFactory = factory;
++                var compiler = earlyCompiler;
++                if (compiler is not null && !ReferenceEquals(factory, DetourFactory.Default))
++                    compiler = null;
++                if (!deferred)
++                {
++                    deferred = true;
++                    deferredStates.Enqueue(this);
++                    if (compiler is not null)
++                    {
++                        compiler.Queue(detourList.NextTrampoline);
++                        if (detourList.SyncInfo.SyncProxy is { } proxy)
++                            compiler.Queue(proxy);
++                        compiler.Queue(Source);
++                        // An IL hook will use its own body instead of the original clone.
++                        if (!endOfChainOutdated && EndOfChain == SourceClone)
++                            compiler.Queue(SourceClone!);
++                    }
++                }
++                if (compiler is not null && added is not null)
++                {
++                    compiler.Queue(added.NextTrampoline);
++                    // Only the generated proxy, never a raw mod callback.
++                    if (added.Entry is System.Reflection.Emit.DynamicMethod proxy && proxy != added.Detour.PublicTarget)
++                        compiler.Queue(proxy);
++                }
++                return true;
++            }
+ 
+-                // compile the method in-band to throw for invalid code here
+-                PlatformTriple.Current.Compile(eoc);
++            /// <summary>Compiles what the deferred changes need. Different methods can be compiled at the same time.</summary>
++            internal void CompileDeferred()
++            {
++                var lockTaken = false;
++                try
++                {
++                    detourLock.Enter(ref lockTaken);
++                    if (!deferred || replayNeeded)
++                        return;
++                    GenerateEndOfChain();
++                    if (EndOfChain == SourceClone && SourceClone is not null)
++                        PlatformTriple.Current.Compile(SourceClone);
++                    PlatformTriple.Current.Compile(detourList.NextTrampoline);
++                    for (var node = detourGraph.ListHead; node is not null; node = node.Next)
++                        CompileNode(node.ChainNode);
++                    for (var node = noConfigChain; node is not null; node = node.Next)
++                        CompileNode(node);
++                    // Redirecting the method needs the address of its own code and of the proxy.
++                    if (detourList.SyncInfo.SyncProxy is { } proxy)
++                        PlatformTriple.Current.Compile(proxy);
++                    PlatformTriple.Current.Compile(Source);
++                }
++                finally
++                {
++                    if (lockTaken)
++                        detourLock.Exit(true);
++                }
++
++                static void CompileNode(ManagedChainNode node)
++                {
++                    PlatformTriple.Current.Compile(node.Entry);
++                    PlatformTriple.Current.Compile(node.NextTrampoline);
++                }
++            }
++
++            /// <summary>Makes the deferred changes effective.</summary>
++            internal void ApplyDeferred(List<Exception> errors)
++            {
++                var lockTaken = false;
++                try
++                {
++                    detourLock.Enter(ref lockTaken);
++                    if (!deferred)
++                        return;
++                    deferred = false;
++                    try
++                    {
++                        if (replayNeeded || (endOfChainOutdated && hookedIl is null))
++                            ApplyManipulators();
++                        GenerateEndOfChain();
++                    }
++                    catch (Exception e)
++                    {
++                        errors.Add(new InvalidOperationException($"Invalid IL hooks on {Source}, looking for the ones to leave out", e));
++                        KeepValidILHooks(errors);
++                    }
++                    UpdateChain(deferredFactory!, out _);
++                    CleanILContexts();
++                    foreach (var entry in removedIlhooks)
++                        entry.Remove();
++                    removedIlhooks.Clear();
++                    deferredNodes.Clear();
++                }
++                finally
++                {
++                    if (lockTaken)
++                        detourLock.Exit(true);
++                }
++            }
+ 
+-                // don't set EndOfChain until after the method successfully compiles, to ensure some semblance of consistenfy
+-                Thread.MemoryBarrier();
+-                EndOfChain = eoc;
++            // Without deferral, a hook that produces invalid code is refused when it is added.
++            // Reach the same result: add them again one at a time and leave out the refused ones.
++            private void KeepValidILHooks(List<Exception> errors)
++            {
++                // Those with a config that were already there before are known to be valid.
++                var nodes = deferredNodes.FindAll(static n => ReferenceEquals(n.ListNode.ChainNode.Hook.ManagerData, n));
++                foreach (var node in nodes)
++                    ilhookGraph.Remove(node);
++                var wanted = noConfigIlhooks.ToArray();
++                noConfigIlhooks.Clear();
++                UpdateEndOfChain();
++                foreach (var node in nodes)
++                {
++                    ilhookGraph.Insert(node);
++                    try
++                    {
++                        UpdateEndOfChain();
++                    }
++                    catch (Exception e)
++                    {
++                        var entry = node.ListNode.ChainNode;
++                        errors.Add(new InvalidOperationException($"IL hook {entry.Manip.Method.DeclaringType}.{entry.Manip.Method.Name} on {Source} left out", e));
++                        ilhookGraph.Remove(node);
++                        entry.IsApplied = false;
++                        entry.Hook.ManagerData = null;
++                        UpdateEndOfChain();
++                    }
++                }
++                foreach (var entry in wanted)
++                {
++                    noConfigIlhooks.Add(entry);
++                    try
++                    {
++                        UpdateEndOfChain(entry);
++                    }
++                    catch (Exception e)
++                    {
++                        errors.Add(new InvalidOperationException($"IL hook {entry.Manip.Method.DeclaringType}.{entry.Manip.Method.Name} on {Source} left out", e));
++                        noConfigIlhooks.Remove(entry);
++                        entry.IsApplied = false;
++                        entry.Hook.ManagerData = null;
++                        UpdateEndOfChain();
++                    }
++                }
+             }
+ 
+             private static void InvokeManipulator(ILHookEntry entry, MethodDefinition def)
+             {
+                 //entry.LastContext?.Dispose(); // we can't safely clean up the old context until after we've updated the chain to point at the new method
+                 entry.IsApplied = true;
++                // Never reached the chain. With direct links, a method that was kept can still need it: it goes away with the last of them.
++                if (!DirectLinks && entry.CurrentContext != entry.LastContext)
++                    entry.CurrentContext?.Dispose();
+                 var il = new ILContext(def);
+                 entry.CurrentContext = il;
+                 il.Invoke(entry.Manip);
+@@ -638,13 +1207,15 @@ namespace MonoMod.RuntimeDetour
+                         return;
+                     var old = entry.LastContext;
+                     entry.LastContext = entry.CurrentContext;
+-                    old?.Dispose();
++                    if (!DirectLinks)
++                        old?.Dispose();
+                 }
+             }
+ 
+             private void UpdateChain(IDetourFactory updatingFactory, out bool stealTrampolines)
+             {
+                 Helpers.Assert(SourceClone is not null);
++                GenerateEndOfChain();
+                 Helpers.Assert(EndOfChain is not null);
+ 
+                 var graphNode = detourGraph.ListHead;
+@@ -665,6 +1236,13 @@ namespace MonoMod.RuntimeDetour
+                 // our chain is now fully built, with the head in chain
+                 detourList.Next = chain; // detourList is the head of the real chain, and represents the original method
+ 
++                if (DirectLinks)
++                {
++                    stealTrampolines = false;
++                    UpdateFromEnd(updatingFactory, EndOfChain);
++                    return;
++                }
++
+                 Volatile.Write(ref detourList.SyncInfo.UpdatingThread, EnvironmentEx.CurrentManagedThreadId);
+                 detourList.SyncInfo.WaitForNoActiveCalls(out stealTrampolines);
+                 try
+@@ -690,6 +1268,17 @@ namespace MonoMod.RuntimeDetour
+                 }
+             }
+ 
++            // Nodes which are already updated lead to the end, the others still follow the previous order:
++            // whatever a concurrent call meets, it goes forward.
++            private void UpdateFromEnd(IDetourFactory factory, MethodBase end)
++            {
++                var nodes = new Stack<ManagedChainNode>();
++                for (ManagedChainNode? node = detourList; node is not null; node = node.Next)
++                    nodes.Push(node);
++                while (nodes.Count != 0)
++                    nodes.Pop().UpdateDetour(factory, end);
++            }
++
+             public event Action<DetourInfo>? DetourApplied;
+             public event Action<DetourInfo>? DetourUndone;
+             public event Action<ILHookInfo>? ILHookApplied;
+@@ -719,9 +1308,12 @@ namespace MonoMod.RuntimeDetour
+         internal sealed class SingleManagedDetourState : SingleDetourStateBase
+         {
+             public readonly MethodInfo PublicTarget;
+-            public readonly MethodInfo InvokeTarget;
++            public MethodInfo InvokeTarget;
+             public readonly IDetourTrampoline NextTrampoline;
+ 
++            // With direct links, the detour of NextTrampoline while this one is not applied.
++            public ICoreDetour? Link;
++
+             public DetourInfo? DetourInfo;
+ 
+             public SingleManagedDetourState(IHook dt) : base(dt)
+@@ -745,6 +1337,176 @@ namespace MonoMod.RuntimeDetour
+ 
+         private static readonly ConcurrentDictionary<MethodBase, ManagedDetourState> detourStates = new();
+ 
++        // Warm up immutable bodies during Load. No chain traversal, Cecil access, publication
++        // or detour locks here. Undo may return a trampoline to the pool, but renting it
++        // again changes its native destination, never the IL that we ask CoreCLR to JIT.
++        private sealed class EarlyCompiler
++        {
++            private readonly Queue<MethodBase> pending = new();
++            private readonly Thread[] workers;
++            private bool stopping;
++
++            internal EarlyCompiler(int count)
++            {
++                workers = new Thread[count];
++                for (var i = 0; i < count; i++)
++                    workers[i] = new Thread(Run, 8 << 20) { IsBackground = true, Name = "MonoMod early JIT" };
++            }
++
++            private int started;
++
++            internal void Start()
++            {
++                for (; started < workers.Length; started++)
++                    workers[started].Start();
++            }
++
++            internal void Queue(MethodBase method)
++            {
++                lock (pending)
++                {
++                    if (stopping)
++                        return;
++                    pending.Enqueue(method);
++                    Monitor.Pulse(pending);
++                }
++            }
++
++            private void Run()
++            {
++                while (true)
++                {
++                    MethodBase method;
++                    lock (pending)
++                    {
++                        while (!stopping && pending.Count == 0)
++                            Monitor.Wait(pending);
++                        if (stopping)
++                            return;
++                        method = pending.Dequeue();
++                    }
++                    try { PlatformTriple.Current.Compile(method); }
++                    catch (Exception e) { MMDbgLog.Trace($"Early compilation failed: {e}"); }
++                }
++            }
++
++            internal void Stop()
++            {
++                lock (pending)
++                {
++                    stopping = true;
++                    pending.Clear();
++                    Monitor.PulseAll(pending);
++                }
++                for (var i = 0; i < started; i++)
++                    workers[i].Join();
++            }
++        }
++
++        private static EarlyCompiler? earlyCompiler;
++        private static volatile Func<MethodBase, bool>? deferFilter;
++        private static readonly ConcurrentQueue<ManagedDetourState> deferredStates = new();
++
++        /// <summary>
++        /// From now on, hooks added to the methods accepted by <paramref name="filter"/> only take effect
++        /// when <see cref="ApplyDeferredUpdates"/> is called. IL manipulators still run at once.
++        /// This compiles a method hooked many times only once.
++        /// </summary>
++        public static void DeferUpdates(Func<MethodBase, bool> filter)
++        {
++            Helpers.ThrowIfArgumentNull(filter);
++            lock (deferredStates)
++            {
++                if (PlatformDetection.OS == OSKind.Libnx && PlatformDetection.Runtime == RuntimeKind.CoreCLR
++                    && Environment.ProcessorCount > 1 && earlyCompiler is null
++                    && !(Switches.TryGetSwitchEnabled("EarlyJit", out var enabled) && !enabled))
++                {
++                    EarlyCompiler? compiler = null;
++                    try
++                    {
++                        compiler = new EarlyCompiler(Math.Min(2, Environment.ProcessorCount - 1));
++                        compiler.Start();
++                        earlyCompiler = compiler;
++                    }
++                    catch (Exception e)
++                    {
++                        compiler?.Stop();
++                        MMDbgLog.Trace($"Could not start early compiler: {e}");
++                    }
++                }
++                deferFilter = filter;
++            }
++        }
++
++        /// <summary>Makes every hook added since <see cref="DeferUpdates"/> effective.</summary>
++        /// <param name="threads">How many threads compile the hooked methods.</param>
++        /// <param name="methods">How many methods were updated.</param>
++        /// <param name="keep">The methods that go on waiting, until this is called again. Hooks added to them from now on wait too.</param>
++        /// <returns>The hooks that had to be left out, and other problems.</returns>
++        public static IReadOnlyList<Exception> ApplyDeferredUpdates(int threads, out int methods, Func<MethodBase, bool>? keep = null)
++        {
++            EarlyCompiler? compiler;
++            lock (deferredStates)
++            {
++                deferFilter = keep;
++                compiler = earlyCompiler;
++                earlyCompiler = null;
++            }
++            // Do not wait for a backlog or rely on speculative work for correctness.
++            // CompileDeferred still checks the final chain, including every IL edit.
++            compiler?.Stop();
++            var states = new List<ManagedDetourState>();
++            var kept = new List<ManagedDetourState>();
++            while (deferredStates.TryDequeue(out var state))
++                (keep is not null && keep(state.Source) ? kept : states).Add(state);
++            foreach (var state in kept)
++                deferredStates.Enqueue(state);
++            methods = states.Count;
++
++            // Manipulators belong to the mods: only on this thread.
++            foreach (var state in states)
++            {
++                try { state.ReplayDeferred(); }
++                catch (Exception e) { MMDbgLog.Trace($"Deferred removal failed: {e}"); }
++            }
++
++            // Compile ahead on several threads. A failure is found again, and handled, below.
++            var next = -1;
++            void Compile()
++            {
++                int index;
++                while ((index = Interlocked.Increment(ref next)) < states.Count)
++                {
++                    try { states[index].CompileDeferred(); }
++                    catch (Exception e) { MMDbgLog.Trace($"Deferred compilation failed: {e}"); }
++                }
++            }
++            var workers = new List<Thread>();
++            while (workers.Count < Math.Min(threads, states.Count) - 1)
++            {
++                var worker = new Thread(Compile, 8 << 20) { IsBackground = true, Name = "MonoMod deferred hooks" };
++                try { worker.Start(); }
++                catch (OutOfMemoryException)
++                {
++                    // The system refuses another thread: this one does the work.
++                    break;
++                }
++                workers.Add(worker);
++            }
++            Compile();
++            foreach (var worker in workers)
++                worker.Join();
++
++            // Redirecting the methods writes to live code: one at a time.
++            var errors = new List<Exception>();
++            foreach (var state in states)
++            {
++                try { state.ApplyDeferred(errors); }
++                catch (Exception e) { errors.Add(e); }
++            }
++            return errors;
++        }
++
+         internal static ManagedDetourState GetDetourState(MethodBase method)
+         {
+             method = PlatformTriple.Current.GetIdentifiable(method);
+diff --git a/src/MonoMod.RuntimeDetour/Hook.cs b/src/MonoMod.RuntimeDetour/Hook.cs
+index 1e072f7acc3bc0e74c8ff263314cc47def17508b..483770d296516b20fe8b678346f455f619fc5fdb 100644
+--- a/src/MonoMod.RuntimeDetour/Hook.cs
++++ b/src/MonoMod.RuntimeDetour/Hook.cs
+@@ -8,6 +8,7 @@ using System.Diagnostics.CodeAnalysis;
+ using System.Linq;
+ using System.Linq.Expressions;
+ using System.Reflection;
++using Emit = System.Reflection.Emit;
+ 
+ namespace MonoMod.RuntimeDetour
+ {
+@@ -465,7 +466,7 @@ namespace MonoMod.RuntimeDetour
+         public MethodInfo Target { get; }
+         MethodInfo IHook.PublicTarget => Target;
+ 
+-        private readonly MethodInfo realTarget;
++        private MethodInfo realTarget;
+         MethodInfo IHook.InvokeTarget => realTarget;
+ 
+ 
+@@ -537,6 +538,8 @@ namespace MonoMod.RuntimeDetour
+         private readonly DetourManager.SingleManagedDetourState detour;
+ 
+         private readonly DataScope<DynamicReferenceCell> delegateObjectScope;
++        // The delegate given to the target to continue the chain. Only its lifetime matters here.
++        private Delegate? invokeNext;
+ 
+         /// <summary>
+         /// Constructs a <see cref="Hook"/> using the specified source and target methods, specified target object, specified <see cref="IDetourFactory"/> and <see cref="DetourConfig"/>,
+@@ -649,8 +652,37 @@ namespace MonoMod.RuntimeDetour
+                 nextDelegateType is not null
+                 ? trampoline.TrampolineMethod.CreateDelegate(nextDelegateType)
+                 : null);
++            invokeNext = hookData.InvokeNext;
+ 
+-            using (var dmd = srcSig.CreateDmd(DebugFormatter.Format($"Hook<{Target.GetID()}>")))
++            var name = DebugFormatter.Format($"Hook<{Target.GetID()}>");
++            if (Target.DeclaringType is { IsValueType: false, IsGenericType: false }
++                && !Target.IsGenericMethod && (Target.CallingConvention & CallingConventions.VarArgs) == 0
++                && TrampolinePool.CreateTemplate(srcSig, name) is { } proxy)
++            {
++                // Same HookData lifetime, argument order and nonvirtual call
++                // as the Cecil path. The destination itself is unchanged.
++                var il = proxy.GetILGenerator();
++                var local = il.DeclareLocal(typeof(HookData));
++                scope = il.EmitNewTypedReference(hookData, out _);
++                il.Emit(Emit.OpCodes.Stloc, local);
++                if (!Target.IsStatic)
++                {
++                    il.Emit(Emit.OpCodes.Ldloc, local);
++                    il.Emit(Emit.OpCodes.Ldfld, HookData_Target);
++                }
++                if (nextDelegateType is not null)
++                {
++                    il.Emit(Emit.OpCodes.Ldloc, local);
++                    il.Emit(Emit.OpCodes.Ldfld, HookData_InvokeNext);
++                }
++                for (var i = 0; i < srcSig.ParameterCount; i++)
++                    il.Emit(Emit.OpCodes.Ldarg, (short)i);
++                il.Emit(Emit.OpCodes.Call, Target);
++                il.Emit(Emit.OpCodes.Ret);
++                return proxy;
++            }
++
++            using (var dmd = srcSig.CreateDmd(name))
+             {
+                 var il = dmd.GetILProcessor();
+                 var module = dmd.Module!;
+@@ -783,11 +815,21 @@ namespace MonoMod.RuntimeDetour
+                 detour.IsValid = false;
+                 if (!(AppDomain.CurrentDomain.IsFinalizingForUnload() || Environment.HasShutdownStarted))
+                     Undo();
+-                delegateObjectScope.Dispose();
+-
+-                if (disposing)
++                if (DetourManager.DirectLinks)
++                {
++                    // Another thread may still be in the target of this hook.
++                    DetourManager.ReleaseHook(detour, delegateObjectScope, trampoline, invokeNext);
++                    invokeNext = null;
++                    realTarget = Target;
++                }
++                else
+                 {
+-                    trampoline.Dispose();
++                    delegateObjectScope.Dispose();
++
++                    if (disposing)
++                    {
++                        trampoline.Dispose();
++                    }
+                 }
+ 
+                 disposedValue = true;
+diff --git a/src/MonoMod.RuntimeDetour/TrampolinePool.cs b/src/MonoMod.RuntimeDetour/TrampolinePool.cs
+index ca94fb4fa6c543d67cc4209dcb651f56e00fac1c..197ab4c08ab69930364bd77e316d5b06209e12e8 100644
+--- a/src/MonoMod.RuntimeDetour/TrampolinePool.cs
++++ b/src/MonoMod.RuntimeDetour/TrampolinePool.cs
+@@ -3,6 +3,8 @@ using MonoMod.Utils;
+ using System;
+ using System.Collections.Concurrent;
+ using System.Reflection;
++using System.Linq;
++using Emit = System.Reflection.Emit;
+ 
+ namespace MonoMod.RuntimeDetour
+ {
+@@ -15,8 +17,40 @@ namespace MonoMod.RuntimeDetour
+         private static ConcurrentBag<WeakReference<MethodInfo>> PoolForSig(MethodSignature sig)
+             => pool.GetOrAdd(sig, _ => new());
+ 
++        // Keep the configured DMD backend for debugging, special signatures and
++        // every method edited by a mod.
++        internal static Type[]? DirectParameters(MethodSignature sig)
++        {
++            if (PlatformDetection.OS != OSKind.Libnx || PlatformDetection.Runtime != RuntimeKind.CoreCLR
++                || !DynamicMethodDefinition.IsDynamicILAvailable
++                || Switches.TryGetSwitchValue(Switches.DMDType, out _)
++                || Switches.TryGetSwitchValue(Switches.DMDDumpTo, out _)
++                || (Switches.TryGetSwitchEnabled(Switches.DMDDebug, out var debug) && debug)
++                || sig.ReturnType.IsByRef || sig.ReturnType.IsPointer || sig.ReturnType.ContainsGenericParameters)
++                return null;
++
++            var args = sig.Parameters.ToArray();
++            foreach (var arg in args)
++                if (arg.IsByRef || arg.IsPointer || arg.ContainsGenericParameters)
++                    return null;
++
++            return args;
++        }
++
++        internal static Emit.DynamicMethod? CreateTemplate(MethodSignature sig, string name)
++        {
++            if (DirectParameters(sig) is not { } args)
++                return null;
++
++            var method = new Emit.DynamicMethod(name, sig.ReturnType, args, typeof(DynamicMethodDefinition), true);
++            for (var i = 0; i < args.Length; i++)
++                method.DefineParameter(i + 1, ParameterAttributes.None, string.Empty);
++            return method;
++        }
++
+         public static MethodInfo Rent(MethodSignature sig)
+         {
++            DetourManager.RecycleTrampolines();
+             var pool = PoolForSig(sig);
+ 
+             while (pool.TryTake(out var wr))
+@@ -28,7 +62,20 @@ namespace MonoMod.RuntimeDetour
+             }
+ 
+             // we couldn't get one from the pool, so we'll create one
+-            using var dmd = sig.CreateDmd($"Trampoline<{sig}>");
++            var name = $"Trampoline<{sig}>";
++            if (CreateTemplate(sig, name) is { } stub)
++            {
++                // Same body and exception as StubCriticalDetour below.
++                var il = stub.GetILGenerator();
++                for (var i = 0; i < 32; i++)
++                    il.Emit(Emit.OpCodes.Nop);
++                il.Emit(Emit.OpCodes.Ldstr, $"{name} should've been detoured!");
++                il.Emit(Emit.OpCodes.Newobj, Exception_ctor);
++                il.Emit(Emit.OpCodes.Throw);
++                return stub;
++            }
++
++            using var dmd = sig.CreateDmd(name);
+             return dmd.StubCriticalDetour().Generate();
+         }
+ 
+@@ -61,3 +108,163 @@ namespace MonoMod.RuntimeDetour
+ 
+     }
+ }
++
++#if NET8_0_OR_GREATER
++namespace MonoMod.RuntimeDetour
++{
++    using System.Buffers.Binary;
++    using System.Reflection.Emit;
++    using MonoMod.Logs;
++
++    // Only the untouched original. An ILHook always gets a fresh Cecil import
++    // of the source method, never this dynamic scope or the rewritten tokens.
++    internal static class OriginalMethodClone
++    {
++        private static readonly OpCode[] codes = ReadOpCodes();
++
++        private static OpCode[] ReadOpCodes()
++        {
++            var result = new OpCode[512];
++            foreach (var field in typeof(OpCodes).GetFields(BindingFlags.Static | BindingFlags.Public))
++            {
++                if (field.GetValue(null) is OpCode op && op.OpCodeType != OpCodeType.Nternal)
++                    result[(op.Value & 255) + (op.Size == 2 ? 256 : 0)] = op;
++            }
++            return result;
++        }
++
++        internal static MethodInfo? TryCreate(MethodBase source, MethodSignature signature)
++        {
++            if (source.DeclaringType is not { IsGenericType: false, IsInterface: false } owner
++                || source.IsGenericMethod || source.IsCollectible || source.Module.Assembly.IsDynamic
++                || (source.CallingConvention & (CallingConventions.VarArgs | CallingConventions.ExplicitThis)) != 0
++                || TrampolinePool.DirectParameters(signature) is not { } args)
++                return null;
++
++            try
++            {
++                if (source.GetMethodBody() is not { } body
++                    || body.GetILAsByteArray() is not { } code)
++                    return null;
++
++                var clone = new DynamicMethod(DebugFormatter.Format($"DMD<{source}>"), signature.ReturnType, args, owner, true);
++                if (!source.IsStatic)
++                    clone.DefineParameter(1, ParameterAttributes.None, "this");
++                foreach (var parameter in source.GetParameters())
++                    clone.DefineParameter(parameter.Position + (source.IsStatic ? 1 : 2), ParameterAttributes.None, parameter.Name);
++
++                var info = clone.GetDynamicILInfo();
++                var locals = SignatureHelper.GetLocalVarSigHelper();
++                foreach (var local in body.LocalVariables)
++                    locals.AddArgument(local.LocalType, local.IsPinned);
++                info.SetLocalSignature(locals.GetSignature());
++                if (!Remap(source.Module, info, code))
++                    return null;
++                if (body.ExceptionHandlingClauses.Count != 0)
++                    CopyHandlers(body, info);
++                info.SetCode(code, body.MaxStackSize);
++                return clone;
++            }
++            catch (Exception e)
++            {
++                // In particular, preserve DMD's fallback for unresolved metadata.
++                MMDbgLog.Trace($"Using DMD for original method: {e}");
++                return null;
++            }
++        }
++
++        // ECMA-335 II.25.4.5, fat EH section. No opcode has changed size,
++        // so all original boundaries (including filters) are still exact.
++        private static void CopyHandlers(System.Reflection.MethodBody body, DynamicILInfo scope)
++        {
++            var clauses = body.ExceptionHandlingClauses;
++            var section = new byte[checked(4 + 24 * clauses.Count)];
++            BinaryPrimitives.WriteInt32LittleEndian(section, checked(section.Length * 256) | 0x41);
++            var offset = 4;
++            foreach (var clause in clauses)
++            {
++                var row = section.AsSpan(offset, 24);
++                BinaryPrimitives.WriteInt32LittleEndian(row, (int)clause.Flags);
++                BinaryPrimitives.WriteInt32LittleEndian(row.Slice(4), clause.TryOffset);
++                BinaryPrimitives.WriteInt32LittleEndian(row.Slice(8), clause.TryLength);
++                BinaryPrimitives.WriteInt32LittleEndian(row.Slice(12), clause.HandlerOffset);
++                BinaryPrimitives.WriteInt32LittleEndian(row.Slice(16), clause.HandlerLength);
++                BinaryPrimitives.WriteInt32LittleEndian(row.Slice(20), clause.Flags switch
++                {
++                    ExceptionHandlingClauseOptions.Clause => scope.GetTokenFor(clause.CatchType!.TypeHandle),
++                    ExceptionHandlingClauseOptions.Filter => clause.FilterOffset,
++                    _ => 0
++                });
++                offset += 24;
++            }
++            scope.SetExceptions(section);
++        }
++
++        // All replacements have exactly the original width. Branch targets,
++        // switch tables, argument indices (including this) and maxstack stay valid.
++        private static bool Remap(Module module, DynamicILInfo scope, Span<byte> code)
++        {
++            while (!code.IsEmpty)
++            {
++                var op = codes[code[0] == 0xfe ? 256 + code[1] : code[0]];
++                if (op.Size == 0)
++                    return false;
++                code = code.Slice(op.Size);
++                switch (op.OperandType)
++                {
++                    case OperandType.InlineNone:
++                        continue;
++                    case OperandType.ShortInlineBrTarget:
++                    case OperandType.ShortInlineI:
++                    case OperandType.ShortInlineVar:
++                        code = code.Slice(1);
++                        continue;
++                    case OperandType.InlineVar:
++                        code = code.Slice(2);
++                        continue;
++                    case OperandType.InlineI8:
++                    case OperandType.InlineR:
++                        code = code.Slice(8);
++                        continue;
++                    case OperandType.InlineSwitch:
++                        var count = BinaryPrimitives.ReadInt32LittleEndian(code);
++                        if (count < 0)
++                            return false;
++                        code = code.Slice(checked(4 + 4 * count));
++                        continue;
++                    case OperandType.InlineBrTarget:
++                    case OperandType.InlineI:
++                    case OperandType.ShortInlineR:
++                        break;
++                    case OperandType.InlineString:
++                        var text = module.ResolveString(BinaryPrimitives.ReadInt32LittleEndian(code));
++                        BinaryPrimitives.WriteInt32LittleEndian(code, scope.GetTokenFor(text));
++                        break;
++                    case OperandType.InlineType:
++                    case OperandType.InlineMethod:
++                    case OperandType.InlineField:
++                    case OperandType.InlineTok:
++                        var member = module.ResolveMember(BinaryPrimitives.ReadInt32LittleEndian(code));
++                        var token = member switch
++                        {
++                            Type type => scope.GetTokenFor(type.TypeHandle),
++                            FieldInfo field when field.DeclaringType is { } t =>
++                                scope.GetTokenFor(field.FieldHandle, t.TypeHandle),
++                            MethodBase method when method.DeclaringType is { } t && (method.CallingConvention & CallingConventions.VarArgs) == 0 =>
++                                scope.GetTokenFor(method.MethodHandle, t.TypeHandle),
++                            _ => 0
++                        };
++                        if (token == 0)
++                            return false;
++                        BinaryPrimitives.WriteInt32LittleEndian(code, token);
++                        break;
++                    default: // e.g. calli signatures require their own metadata import
++                        return false;
++                }
++                code = code.Slice(4);
++            }
++            return true;
++        }
++    }
++}
++#endif
+diff --git a/src/MonoMod.Utils/Cil/ILContext.cs b/src/MonoMod.Utils/Cil/ILContext.cs
+index 030d9fe7870c8f89d63ae2e08cc12ae9915fe108..107efba39c03e5225c752ac0d7ea92e5589d3909 100644
+--- a/src/MonoMod.Utils/Cil/ILContext.cs
++++ b/src/MonoMod.Utils/Cil/ILContext.cs
+@@ -170,10 +170,20 @@ namespace MonoMod.Cil
+         {
+             if (instr is null)
+                 return Instrs.Count;
+-            var index = Instrs.IndexOf(instr);
+-            return index == -1 ? Instrs.Count : index;
++            // Cursors move step by step: look around the last answer before going through the whole body.
++            var instrs = Instrs;
++            var last = Math.Min(lastIndex + 4, instrs.Count - 1);
++            for (var i = Math.Max(lastIndex - 2, 0); i <= last; i++)
++                if (ReferenceEquals(instrs[i], instr))
++                    return lastIndex = i;
++            var index = instrs.IndexOf(instr);
++            if (index == -1)
++                return instrs.Count;
++            return lastIndex = index;
+         }
+ 
++        internal int lastIndex;
++
+         /// <summary>
+         /// Obtain all labels pointing at the given instruction.
+         /// </summary>
+diff --git a/src/MonoMod.Utils/Cil/ILCursor.cs b/src/MonoMod.Utils/Cil/ILCursor.cs
+index e9a3d1b87acc4a3e09014edda9bd23a2efac50d2..686e52db728631b0530fef346b5756479b3cf499 100644
+--- a/src/MonoMod.Utils/Cil/ILCursor.cs
++++ b/src/MonoMod.Utils/Cil/ILCursor.cs
+@@ -287,6 +287,7 @@ namespace MonoMod.Cil
+             if (index < 0)
+                 index += Instrs.Count;
+ 
++            Context.lastIndex = index;
+             return Goto(index == Instrs.Count ? null : Instrs[index], moveType, setTarget);
+         }
+ 
+diff --git a/src/MonoMod.Utils/DynData.cs b/src/MonoMod.Utils/DynData.cs
+index 6c82cc3b26edf0a72ff5c4aeaa674fa321a7c81d..39a4719e502692269ec0bb22ca560355af16c48e 100644
+--- a/src/MonoMod.Utils/DynData.cs
++++ b/src/MonoMod.Utils/DynData.cs
+@@ -28,6 +28,8 @@ namespace MonoMod.Utils
+             public readonly Dictionary<string, Action<TTarget, object?>> Setters = new();
+             public readonly Dictionary<string, object?> Data = new();
+             public readonly HashSet<string> Disposable = new();
++            // Many mods make a new DynData for the same object in every frame: one reference is enough for all of them.
++            public WeakReference? Weak;
+ 
+             ~_Data_()
+             {
+@@ -130,8 +132,6 @@ namespace MonoMod.Utils
+         {
+             if (obj != null)
+             {
+-                var weak = new WeakReference(obj);
+-
+                 object key = obj;
+ 
+                 if (!_DataMap.TryGetValue(key, out var data))
+@@ -141,7 +141,7 @@ namespace MonoMod.Utils
+                 }
+                 _Data = data;
+ 
+-                Weak = weak;
++                Weak = data.Weak ??= new WeakReference(obj);
+                 if (keepAlive)
+                     KeepAlive = obj;
+ 
+@@ -181,15 +181,10 @@ namespace MonoMod.Utils
+             }
+         }
+ 
+-        ~DynData()
+-        {
+-            Dispose(false);
+-        }
+-
++        // No finalizer: there was nothing left to do in it, and it made each of these objects slow to create and to collect.
+         public void Dispose()
+         {
+             Dispose(true);
+-            GC.SuppressFinalize(this);
+         }
+ 
+     }
+diff --git a/src/MonoMod.Utils/DynamicData.cs b/src/MonoMod.Utils/DynamicData.cs
+index e4bd3234d7de5b69b622aa83a04d13953ee6d820..82c542cbf484ee5d732c715c0935d6d680072bee 100644
+--- a/src/MonoMod.Utils/DynamicData.cs
++++ b/src/MonoMod.Utils/DynamicData.cs
+@@ -13,8 +13,6 @@ namespace MonoMod.Utils
+     public sealed class DynamicData : DynamicObject, IDisposable, IEnumerable<KeyValuePair<string, object?>>
+     {
+ 
+-        private static readonly object?[] _NoArgs = ArrayEx.Empty<object?>();
+-
+         public static event Action<DynamicData, Type, object?>? OnInitialize;
+ 
+         private static readonly Dictionary<Type, _Cache_> _CacheMap = new();
+@@ -27,14 +25,52 @@ namespace MonoMod.Utils
+         private readonly _Cache_ _Cache;
+         private readonly _Data_ _Data;
+ 
++        // Making the invoker of a member compiles a method, and most members of a type are never asked for.
++        // Each one is made when it is first used, falling back to pure reflection if that fails.
++        private sealed class LazyInvoker
++        {
++            private readonly MemberInfo Member;
++            private FastReflectionHelper.FastInvoker? Made;
++
++            public LazyInvoker(MemberInfo member) => Member = member;
++
++            private FastReflectionHelper.FastInvoker Invoker => Made ?? Make();
++
++            public object? Get(object? obj) => Invoker(obj);
++            public void Set(object? obj, object? value) => Invoker(obj, value);
++            public object? Call(object? obj, object?[]? args) => Invoker(obj, args);
++
++            [SuppressMessage("Design", "CA1031:Do not catch general exception types",
++                Justification = "If a failure occurs within the try block, we fall back to using raw reflection instead of fast invokers.")]
++            [MethodImpl(MethodImplOptions.NoInlining)]
++            private FastReflectionHelper.FastInvoker Make()
++            {
++                FastReflectionHelper.FastInvoker made;
++                try
++                {
++                    made = Member.GetFastInvoker();
++                }
++                catch
++                {
++                    made = Member is FieldInfo field ? (obj, args) =>
++                    {
++                        if (args is null || args.Length == 0)
++                            return field.GetValue(obj);
++                        field.SetValue(obj, args[0]);
++                        return null;
++                    }
++                    : ((MethodBase)Member).Invoke;
++                }
++                return Made = made;
++            }
++        }
++
+         private class _Cache_
+         {
+             public readonly Dictionary<string, Func<object?, object?>> Getters = new();
+             public readonly Dictionary<string, Action<object?, object?>> Setters = new();
+             public readonly Dictionary<string, Func<object?, object?[]?, object?>> Methods = new();
+ 
+-            [SuppressMessage("Design", "CA1031:Do not catch general exception types",
+-                Justification = "If a failure occurs within the try block, we fall back to using raw reflection instead of fast invokers.")]
+             public _Cache_(Type? targetType)
+             {
+                 var first = true;
+@@ -45,18 +81,9 @@ namespace MonoMod.Utils
+                         var name = field.Name;
+                         if (!Getters.ContainsKey(name) && !Setters.ContainsKey(name))
+                         {
+-                            try
+-                            {
+-                                var fastInvoker = field.GetFastInvoker();
+-                                Getters[name] = (obj) => fastInvoker(obj);
+-                                Setters[name] = (obj, value) => fastInvoker(obj, value);
+-                            }
+-                            catch
+-                            {
+-                                // eat the exception and fall back to pure reflection
+-                                Getters[name] = field.GetValue;
+-                                Setters[name] = field.SetValue;
+-                            }
++                            var invoker = new LazyInvoker(field);
++                            Getters[name] = invoker.Get;
++                            Setters[name] = invoker.Set;
+                         }
+                     }
+ 
+@@ -67,31 +94,13 @@ namespace MonoMod.Utils
+                         var get = prop.GetGetMethod(true);
+                         if (get != null && !Getters.ContainsKey(name))
+                         {
+-                            try
+-                            {
+-                                var fastInvoker = get.GetFastInvoker();
+-                                Getters[name] = (obj) => fastInvoker(obj);
+-                            }
+-                            catch
+-                            {
+-                                // eat the exception and fall back to pure reflection
+-                                Getters[name] = (obj) => get.Invoke(obj, _NoArgs);
+-                            }
++                            Getters[name] = new LazyInvoker(get).Get;
+                         }
+ 
+                         var set = prop.GetSetMethod(true);
+                         if (set != null && !Setters.ContainsKey(name))
+                         {
+-                            try
+-                            {
+-                                var fastInvoker = set.GetFastInvoker();
+-                                Setters[name] = (obj, value) => fastInvoker(obj, value);
+-                            }
+-                            catch
+-                            {
+-                                // eat the exception and fall back to pure reflection
+-                                Setters[name] = (obj, value) => set.Invoke(obj, new[] { value });
+-                            }
++                            Setters[name] = new LazyInvoker(set).Set;
+                         }
+                     }
+ 
+@@ -120,16 +129,7 @@ namespace MonoMod.Utils
+                         if (kvp.Value.IsGenericMethod)
+                             continue;
+ 
+-                        try
+-                        {
+-                            var cb = kvp.Value.GetFastInvoker();
+-                            Methods[kvp.Key] = (target, args) => cb(target, args);
+-                        }
+-                        catch
+-                        {
+-                            // eat the exception and fall back to pure reflection
+-                            Methods[kvp.Key] = kvp.Value.Invoke;
+-                        }
++                        Methods[kvp.Key] = new LazyInvoker(kvp.Value).Call;
+                     }
+ 
+                     first = false;
+diff --git a/src/MonoMod.Utils/DynamicReferenceManager.cs b/src/MonoMod.Utils/DynamicReferenceManager.cs
+index 9396bfbdc4bf2094e7f8dc693076c634085f691b..db588006358792671444048dac114b65a9eeccfe 100644
+--- a/src/MonoMod.Utils/DynamicReferenceManager.cs
++++ b/src/MonoMod.Utils/DynamicReferenceManager.cs
+@@ -32,7 +32,15 @@ namespace MonoMod.Utils
+         private abstract class Cell
+         {
+             public readonly nuint Type;
+-            protected Cell(nuint type) => Type = type;
++            // Every emitted hook reads its cell on every invocation. Keep the
++            // identity check for recycled slots, but compute it only once,
++            // before publishing the cell through the volatile array slot.
++            public readonly int Hash;
++            protected Cell(nuint type)
++            {
++                Type = type;
++                Hash = RuntimeHelpers.GetHashCode(this);
++            }
+         }
+ 
+         private class RefCell : Cell
+@@ -88,7 +96,7 @@ namespace MonoMod.Utils
+ 
+                 // once we've decided on a cell to use, write it and continue on our way
+                 Volatile.Write(ref array[idx], cell);
+-                cellRef = new(idx, cell.GetHashCode());
++                cellRef = new(idx, cell.Hash);
+ 
+                 // the allocation is complete
+             }
+@@ -137,7 +145,7 @@ namespace MonoMod.Utils
+ 
+                     var array = cells;
+                     var cell = Volatile.Read(ref array[data.Index]);
+-                    if (cell is null || cell.GetHashCode() != data.Hash)
++                    if (cell is null || cell.Hash != data.Hash)
+                     {
+                         // the cell is wrong, and this is somehow the second dispose... don't do anything
+                         return;
+@@ -159,10 +167,11 @@ namespace MonoMod.Utils
+             }
+         }
+ 
++        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+         private static Cell GetCell(DynamicReferenceCell cellRef)
+         {
+             var cell = Volatile.Read(ref cells[cellRef.Index]);
+-            if (cell is null || cell.GetHashCode() != cellRef.Hash)
++            if (cell is null || cell.Hash != cellRef.Hash)
+             {
+                 throw new ArgumentException("Referenced cell no longer exists", nameof(cellRef));
+             }
+diff --git a/src/MonoMod.Utils/Extensions.CecilCIL.cs b/src/MonoMod.Utils/Extensions.CecilCIL.cs
+index 0f28f7f2b614f0886d847e25dd9863444015a4fd..c0387f0c48ee0206ffc935b43b007bc68ee527e8 100644
+--- a/src/MonoMod.Utils/Extensions.CecilCIL.cs
++++ b/src/MonoMod.Utils/Extensions.CecilCIL.cs
+@@ -1,7 +1,7 @@
+ ﻿using Mono.Cecil;
+ using Mono.Cecil.Cil;
+ using System;
+-using System.Collections.Generic;
++using System.Reflection;
+ 
+ namespace MonoMod.Utils
+ {
+@@ -11,44 +11,37 @@ namespace MonoMod.Utils
+         private static readonly Type t_Code = typeof(Code);
+         private static readonly Type t_OpCodes = typeof(OpCodes);
+ 
+-        private static readonly Dictionary<int, OpCode> _ToLongOp = new Dictionary<int, OpCode>();
++        // Every branch of every method that is patched goes through these, several times: look the names up once.
++        private static readonly OpCode?[] _ToLongOp = MapOps(false), _ToShortOp = MapOps(true);
++
++        private static OpCode?[] MapOps(bool toShort)
++        {
++            var map = new OpCode?[Enum.GetValues(t_Code).Length];
++            foreach (var field in t_OpCodes.GetFields(BindingFlags.Public | BindingFlags.Static))
++            {
++                if (field.GetValue(null) is not OpCode op)
++                    continue;
++                var name = op.Code.ToString();
++                var isShort = name.EndsWith("_S", StringComparison.Ordinal);
++                map[(int)op.Code] = isShort == toShort ? op
++                    : (OpCode?)t_OpCodes.GetField(toShort ? name + "_S" : name.Substring(0, name.Length - 2))?.GetValue(null) ?? op;
++            }
++            return map;
++        }
++
+         /// <summary>
+         /// Get the long form opcode for any short form opcode.
+         /// </summary>
+         /// <param name="op">The short form opcode.</param>
+         /// <returns>The long form opcode.</returns>
+-        public static OpCode ToLongOp(this OpCode op)
+-        {
+-            var name = Enum.GetName(t_Code, op.Code);
+-            if (name is null || !name.EndsWith("_S", StringComparison.Ordinal))
+-                return op;
+-            lock (_ToLongOp)
+-            {
+-                if (_ToLongOp.TryGetValue((int)op.Code, out var found))
+-                    return found;
+-                return _ToLongOp[(int)op.Code] = (OpCode?)t_OpCodes.GetField(name.Substring(0, name.Length - 2))?.GetValue(null) ?? op;
+-            }
+-        }
++        public static OpCode ToLongOp(this OpCode op) => _ToLongOp[(int)op.Code] ?? op;
+ 
+-        private static readonly Dictionary<int, OpCode> _ToShortOp = new Dictionary<int, OpCode>();
+         /// <summary>
+         /// Get the short form opcode for any long form opcode.
+         /// </summary>
+         /// <param name="op">The long form opcode.</param>
+         /// <returns>The short form opcode.</returns>
+-        public static OpCode ToShortOp(this OpCode op)
+-        {
+-            var name = Enum.GetName(t_Code, op.Code);
+-            if (name is null || name.EndsWith("_S", StringComparison.Ordinal))
+-                return op;
+-            lock (_ToShortOp)
+-            {
+-                if (_ToShortOp.TryGetValue((int)op.Code, out var found))
+-                    return found;
+-                return _ToShortOp[(int)op.Code] = (OpCode?)t_OpCodes.GetField(name + "_S")?.GetValue(null) ?? op;
+-            }
+-        }
+-
++        public static OpCode ToShortOp(this OpCode op) => _ToShortOp[(int)op.Code] ?? op;
+ 
+         /// <summary>
+         /// Calculate updated instruction offsets. Required for certain manual fixes.
