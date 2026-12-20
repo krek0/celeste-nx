@@ -1,0 +1,1716 @@
+diff --git a/include/c11/threads.h b/include/c11/threads.h
+index b512521535f8af5b29bf5323297ac81d9344af0f..25ef672d00fb7a1ab51331c3dea0ad41b42fa329 100644
+--- a/include/c11/threads.h
++++ b/include/c11/threads.h
+@@ -43,7 +43,7 @@
+ 
+ /*-------------------- 7.25.7 Time functions --------------------*/
+ // 7.25.6.1
+-#ifndef HAVE_TIMESPEC_GET
++#if !defined(HAVE_TIMESPEC_GET) && !defined(__SWITCH__)
+ #include <sys/time.h>
+ 
+ static inline int
+diff --git a/meson.build b/meson.build
+index 0ed24fd6fcc9d381ba32de01491a5b49d227404e..5e5d95ad89e1d8d9f736f1b5aaef0b25a8892dbf 100644
+--- a/meson.build
++++ b/meson.build
+@@ -837,6 +837,10 @@ if _shader_cache != 'false'
+     if _shader_cache == 'true'
+       error('Shader Cache does not currently work on Windows')
+     endif
++    if host_machine.system() == 'horizon'
++      # Celeste NX: the files are those of host/shaders.c
++      pre_args += '-DENABLE_SHADER_CACHE'
++    endif
+   else
+     pre_args += '-DENABLE_SHADER_CACHE'
+     with_shader_cache = true
+diff --git a/src/egl/drivers/switch/egl_switch.c b/src/egl/drivers/switch/egl_switch.c
+index af56ca6fcef816d000eae7cb81f09c8320076ce5..35723f5e64405841960c79a7d399ed4b5a1732ec 100644
+--- a/src/egl/drivers/switch/egl_switch.c
++++ b/src/egl/drivers/switch/egl_switch.c
+@@ -54,6 +54,7 @@
+ #include "util/format/u_format.h"
+ #include "util/u_inlines.h"
+ #include "util/u_memory.h"
++#include "util/u_queue.h"
+ 
+ #include "state_tracker/st_api.h"
+ #include "state_tracker/st_gl_api.h"
+@@ -102,6 +103,9 @@ struct switch_egl_surface
+     s32 cur_slot;
+     struct pipe_resource *buffers[NUM_BUFFERS];
+     NvFence fences[NUM_BUFFERS];
++
++    struct util_queue_fence swapped; /* Signalled unless a swap is pending. */
++    struct st_context_iface *swap_context;
+ };
+ 
+ struct switch_framebuffer
+@@ -155,7 +159,9 @@ switch_st_framebuffer_validate(struct st_context_iface *stctx, struct st_framebu
+             {
+                 case ST_ATTACHMENT_BACK_LEFT:
+                 {
++                    uint64_t since = switch_gl_ticks();
+                     Result rc = nwindowDequeueBuffer(surface->nw, &surface->cur_slot, NULL);
++                    switch_gl_buffer += switch_gl_ticks() - since;
+                     if (R_FAILED(rc)) fatalThrow(rc);
+ 
+                     // Use the dequeued buffer as the back buffer
+@@ -309,6 +315,7 @@ switch_create_window_surface(_EGLDriver *drv, _EGLDisplay *dpy,
+ 
+     surface->stfbi = &fb->base;
+     surface->cur_slot = -1;
++    util_queue_fence_init(&surface->swapped);
+ 
+     // Setup the st_framebuffer_iface
+     fb->base.visual = &config->stvis;
+@@ -449,6 +456,23 @@ switch_add_configs_for_visuals(_EGLDisplay *dpy)
+ 
+ // Called from st_api_create_context. This is only ever used for detecting
+ // whether the ST_MANAGER_BROKEN_INVALIDATE workaround is required.
++Result switch_worker_affinity;
++Handle switch_worker_handle;
++int switch_worker_core = -1;
++static void
++switch_st_set_background_context(struct st_context_iface *stctx,
++                                 struct util_queue_monitoring *stats)
++{
++    /* EGL framebuffer callbacks use explicit stctx/surface pointers, not EGL TLS.
++       Mesa initializes the worker's GL TLS immediately after this callback. */
++    switch_worker_handle = threadGetCurHandle();
++    switch_worker_affinity = svcSetThreadCoreMask(CUR_THREAD_HANDLE, 1, 1ULL << 1);
++    /* Every frame waits for this thread. At the default priority it shares its core, 10 ms at a time,
++       with the background threads of the runtime: garbage collection and compilation. */
++    svcSetThreadPriority(CUR_THREAD_HANDLE, 0x2c);
++    switch_worker_core = svcGetCurrentProcessorNumber();
++}
++
+ static int
+ switch_st_get_param(struct st_manager *stmgr, enum st_manager_param param)
+ {
+@@ -490,6 +514,7 @@ switch_initialize(_EGLDriver *drv, _EGLDisplay *dpy)
+     }
+ 
+     stmgr->get_param = switch_st_get_param;
++    stmgr->set_background_context = switch_st_set_background_context;
+ 
+     // Create nouveau screen
+     TRACE("Creating nouveau screen\n");
+@@ -607,6 +632,8 @@ switch_create_context(_EGLDriver *drv, _EGLDisplay *dpy, _EGLConfig *conf,
+         goto cleanup;
+     }
+ 
++    /* The driver works on another core. */
++    context->stctx->start_thread(context->stctx);
+     return &context->base;
+ 
+ cleanup:
+@@ -623,6 +650,7 @@ switch_destroy_context(_EGLDriver* drv, _EGLDisplay *disp, _EGLContext* ctx)
+ 
+     if (_eglPutContext(ctx))
+     {
++        context->stctx->thread_finish(context->stctx);
+         context->stctx->destroy(context->stctx);
+         free(context);
+         ctx = NULL;
+@@ -647,6 +675,11 @@ switch_make_current(_EGLDriver* drv, _EGLDisplay* dpy, _EGLSurface *dsurf,
+     if (!_eglBindContext(ctx, dsurf, rsurf, &old_ctx, &old_dsurf, &old_rsurf))
+         return EGL_FALSE;
+ 
++    /* Finish old work before replacing drawables or releasing their references. */
++    if (old_ctx) {
++        struct switch_egl_context *old = switch_egl_context(old_ctx);
++        old->stctx->thread_finish(old->stctx);
++    }
+     EGLBoolean ret = disp->stapi->make_current(disp->stapi, cont ? cont->stctx : NULL,
+         draw_surf ? draw_surf->stfbi : NULL, read_surf ? read_surf->stfbi : NULL);
+ 
+@@ -675,20 +708,47 @@ switch_swap_interval(_EGLDriver *drv, _EGLDisplay *dpy, _EGLSurface *surf, EGLin
+ }
+ 
+ 
+-static EGLBoolean
+-switch_swap_buffers(_EGLDriver *drv, _EGLDisplay *dpy, _EGLSurface *surf)
++static void
++switch_count_frame(void)
+ {
+-    CALLED();
+-    struct switch_egl_surface* surface = switch_egl_surface(surf);
+-    struct switch_egl_context* context = switch_egl_context(surface->base.CurrentContext);
++    static int wanted = -1, frames;
++    static uint64_t start, before[8];
++    if (wanted < 0) wanted = debug_get_bool_option("CELESTE64_MESA_STATS", false);
++    if (!wanted) return;
++    uint64_t now = armGetSystemTick(), each[8] = { switch_gl_idle, switch_gl_fence, switch_gl_buffer, switch_gl_memory, switch_gl_staging, switch_gl_copy, switch_gl_copied, switch_gl_textures };
++    frames++;
++    if (start && armTicksToNs(now - start) < 2000000000) return;
++    #define PER_FRAME(ticks) (armTicksToNs(ticks) / 1e6 / frames)
++    if (start) {
++        for (int i = 0; i < 8; i++) before[i] = each[i] - before[i];
++        printf("GL_THREAD at %.1f s, %d frames of %.2f ms: no command %.2f, graphics chip %.2f, screen buffer %.2f, work %.2f\n", armTicksToNs(now) / 1e9, frames, PER_FRAME(now - start),
++               PER_FRAME(before[0]), PER_FRAME(before[1]), PER_FRAME(before[2]), PER_FRAME(now - start - before[0] - before[1] - before[2]));
++        if (before[7] > 20 || before[6] >> 20 > 20)
++            printf("GL_THREAD textures: %llu new, memory %.0f ms, copy buffers %.0f ms, %llu MB copied in %.0f ms\n", (unsigned long long)before[7], armTicksToNs(before[3]) / 1e6,
++                   armTicksToNs(before[4]) / 1e6, (unsigned long long)before[6] >> 20, armTicksToNs(before[5]) / 1e6);
++    }
++    #undef PER_FRAME
++    memcpy(before, each, sizeof(before));
++    start = now; frames = 0;
++}
++
++/* Runs on the GL worker, after every command of the frame. The worker is also the one
++   that dequeues the next buffer, so all of this state stays on a single thread. */
++static void
++switch_swap_now(void *data)
++{
++    struct switch_egl_surface* surface = data;
++    struct st_context_iface* stctx = surface->swap_context;
+ 
+     if (surface->cur_slot < 0) {
+         TRACE("Nothing to do\n");
+-        return EGL_TRUE;
++        util_queue_fence_signal(&surface->swapped);
++        return;
+     }
+ 
++    switch_count_frame();
+     TRACE("Flushing context\n");
+-    context->stctx->flush(context->stctx, ST_FLUSH_END_OF_FRAME, NULL, NULL, NULL);
++    stctx->flush(stctx, ST_FLUSH_END_OF_FRAME, NULL, NULL, NULL);
+ 
+     NvMultiFence mf = {0};
+     NvFence fence;
+@@ -712,6 +772,22 @@ switch_swap_buffers(_EGLDriver *drv, _EGLDisplay *dpy, _EGLSurface *surf)
+     surface->attachments[ST_ATTACHMENT_BACK_LEFT] = NULL;
+     surface->attachments[ST_ATTACHMENT_FRONT_LEFT] = old_back;
+     p_atomic_inc(&surface->stfbi->stamp);
++    util_queue_fence_signal(&surface->swapped);
++}
++
++static EGLBoolean
++switch_swap_buffers(_EGLDriver *drv, _EGLDisplay *dpy, _EGLSurface *surf)
++{
++    CALLED();
++    struct switch_egl_surface* surface = switch_egl_surface(surf);
++    struct switch_egl_context* context = switch_egl_context(surface->base.CurrentContext);
++
++    /* Stay at most one frame ahead of the display. */
++    util_queue_fence_wait(&surface->swapped);
++    util_queue_fence_reset(&surface->swapped);
++    surface->swap_context = context->stctx;
++    if (!st_thread_run(context->stctx, switch_swap_now, surface))
++        switch_swap_now(surface);
+     return EGL_TRUE;
+ }
+ 
+diff --git a/src/gallium/drivers/nouveau/codegen/nv50_ir_emit_gm107.cpp b/src/gallium/drivers/nouveau/codegen/nv50_ir_emit_gm107.cpp
+index e244bd0d61056a9da0745f98fb52d4c780c4a335..283d822fc3dbdcc0b0154fc07bd643b88a1614d6 100644
+--- a/src/gallium/drivers/nouveau/codegen/nv50_ir_emit_gm107.cpp
++++ b/src/gallium/drivers/nouveau/codegen/nv50_ir_emit_gm107.cpp
+@@ -4611,3 +4611,75 @@ TargetGM107::createCodeEmitterGM107(Program::Type type)
+ }
+ 
+ } // namespace nv50_ir
++
++/* For nvc0_program.c, which keeps the translated programs from one start to the next: what is corrected in the code when it
++ * is sent, as numbers. The address of a function is another one each time.
++ */
++extern "C" {
++
++/* Returns how many words it takes, and 0 when it cannot be kept. */
++unsigned
++nv50_ir_corrections_write(const void *relocData, const void *fixupData, uint32_t *out)
++{
++   const nv50_ir::RelocInfo *relocs = (const nv50_ir::RelocInfo *)relocData;
++   const nv50_ir::FixupInfo *fixups = (const nv50_ir::FixupInfo *)fixupData;
++   const unsigned nr = relocs ? relocs->count : 0, nf = fixups ? fixups->count : 0;
++
++   for (unsigned i = 0; i < nf; ++i)
++      if (fixups->entry[i].apply != nv50_ir::interpApply && fixups->entry[i].apply != nv50_ir::selpFlip)
++         return 0;
++   if (out) {
++      *out++ = nr;
++      *out++ = nf;
++      for (unsigned i = 0; i < nr; ++i) {
++         const nv50_ir::RelocEntry &e = relocs->entry[i];
++         *out++ = e.data; *out++ = e.mask; *out++ = e.offset; *out++ = (uint32_t)(int32_t)e.bitPos; *out++ = e.type;
++      }
++      for (unsigned i = 0; i < nf; ++i) {
++         *out++ = fixups->entry[i].apply == nv50_ir::selpFlip;
++         *out++ = fixups->entry[i].val;
++      }
++   }
++   return 2 + 5 * nr + 2 * nf;
++}
++
++bool
++nv50_ir_corrections_read(const uint32_t *in, unsigned words, void **relocData, void **fixupData)
++{
++   *relocData = *fixupData = NULL;
++   if (words < 2 || in[0] > words || in[1] > words || words != 2 + 5 * in[0] + 2 * in[1])
++      return false;
++   const unsigned nr = in[0], nf = in[1];
++   in += 2;
++   if (nr) {
++      nv50_ir::RelocInfo *relocs = (nv50_ir::RelocInfo *)CALLOC(1, sizeof(nv50_ir::RelocInfo) + nr * sizeof(nv50_ir::RelocEntry));
++      if (!relocs)
++         return false;
++      relocs->count = nr;
++      for (unsigned i = 0; i < nr; ++i, in += 5) {
++         relocs->entry[i].data = in[0];
++         relocs->entry[i].mask = in[1];
++         relocs->entry[i].offset = in[2];
++         relocs->entry[i].bitPos = (int32_t)in[3];
++         relocs->entry[i].type = (nv50_ir::RelocEntry::Type)in[4];
++      }
++      *relocData = relocs;
++   }
++   if (nf) {
++      nv50_ir::FixupInfo *fixups = (nv50_ir::FixupInfo *)CALLOC(1, sizeof(nv50_ir::FixupInfo) + nf * sizeof(nv50_ir::FixupEntry));
++      if (!fixups) {
++         FREE(*relocData);
++         *relocData = NULL;
++         return false;
++      }
++      fixups->count = nf;
++      for (unsigned i = 0; i < nf; ++i, in += 2) {
++         fixups->entry[i].apply = in[0] ? nv50_ir::selpFlip : nv50_ir::interpApply;
++         fixups->entry[i].val = in[1];
++      }
++      *fixupData = fixups;
++   }
++   return true;
++}
++
++}
+diff --git a/src/gallium/drivers/nouveau/nouveau_fence.c b/src/gallium/drivers/nouveau/nouveau_fence.c
+index a830f8133d7163947c4d7279e183823217139ec1..a54c70ce11cf8a97569ce2cb975db612f8c51da7 100644
+--- a/src/gallium/drivers/nouveau/nouveau_fence.c
++++ b/src/gallium/drivers/nouveau/nouveau_fence.c
+@@ -24,6 +24,7 @@
+ #include "nouveau_winsys.h"
+ #include "nouveau_fence.h"
+ #include "util/os_time.h"
++#include "util/u_queue.h"
+ 
+ #ifdef PIPE_OS_UNIX
+ #include <sched.h>
+@@ -200,8 +201,10 @@ nouveau_fence_wait(struct nouveau_fence *fence, struct pipe_debug_callback *debu
+    if (!nouveau_fence_kick(fence))
+       return false;
+ 
++   uint64_t since = switch_gl_ticks();
+    do {
+       if (fence->state == NOUVEAU_FENCE_STATE_SIGNALLED) {
++         switch_gl_fence += switch_gl_ticks() - since;
+          if (debug && debug->debug_message)
+             pipe_debug_message(debug, PERF_INFO,
+                                "stalled %.3f ms waiting for fence",
+diff --git a/src/gallium/drivers/nouveau/nouveau_mm.c b/src/gallium/drivers/nouveau/nouveau_mm.c
+index 3ba6ea95d1d79b86eb5acf6aed29944cdfc393c0..5ace46f32170305e6e62a7c561aea40575646281 100644
+--- a/src/gallium/drivers/nouveau/nouveau_mm.c
++++ b/src/gallium/drivers/nouveau/nouveau_mm.c
+@@ -185,7 +185,12 @@ nouveau_mm_allocate(struct nouveau_mman *cache,
+       slab = LIST_ENTRY(struct mm_slab, bucket->used.next, head);
+    } else {
+       if (list_is_empty(&bucket->free)) {
+-         mm_slab_new(cache, MAX2(mm_get_order(size), MM_MIN_ORDER));
++         ret = mm_slab_new(cache, MAX2(mm_get_order(size), MM_MIN_ORDER));
++         if (ret) {
++            /* Leave the empty bucket intact; its list head is not a slab. */
++            *offset = 0;
++            return NULL;
++         }
+       }
+       slab = LIST_ENTRY(struct mm_slab, bucket->free.next, head);
+ 
+@@ -193,12 +198,18 @@ nouveau_mm_allocate(struct nouveau_mman *cache,
+       list_add(&slab->head, &bucket->used);
+    }
+ 
+-   *offset = mm_slab_alloc(slab) << slab->order;
+-
++   /* Allocate bookkeeping before consuming a slot so failure cannot leak it. */
+    alloc = MALLOC_STRUCT(nouveau_mm_allocation);
+    if (!alloc)
+       return NULL;
+ 
++   int slot = mm_slab_alloc(slab);
++   if (slot < 0) {
++      FREE(alloc);
++      return NULL;
++   }
++   *offset = (unsigned)slot << slab->order;
++
+    nouveau_bo_ref(slab->bo, bo);
+ 
+    if (slab->free == 0) {
+diff --git a/src/gallium/drivers/nouveau/nouveau_screen.c b/src/gallium/drivers/nouveau/nouveau_screen.c
+index 22fdb9f8ccdd51fe40605bc02486b61d21a7c447..43db588abd81b911be7635adc5e908f2b2d856d9 100644
+--- a/src/gallium/drivers/nouveau/nouveau_screen.c
++++ b/src/gallium/drivers/nouveau/nouveau_screen.c
+@@ -152,6 +152,11 @@ nouveau_disk_cache_create(struct nouveau_screen *screen)
+    char cache_id[20 * 2 + 1];
+    uint64_t driver_flags = 0;
+ 
++#ifdef __SWITCH__
++   screen->disk_shader_cache = disk_cache_create("", "", 0); /* host/shaders.c knows the version of the driver */
++   return;
++#endif
++
+    _mesa_sha1_init(&ctx);
+    if (!disk_cache_get_function_identifier(nouveau_disk_cache_create,
+                                            &ctx))
+diff --git a/src/gallium/drivers/nouveau/nv50/nv50_miptree.c b/src/gallium/drivers/nouveau/nv50/nv50_miptree.c
+index 6248e36911667794f15632f5350d29fbf99eb11d..8438325e98a2eeebeeef91fc57d91c5ba67b62f4 100644
+--- a/src/gallium/drivers/nouveau/nv50/nv50_miptree.c
++++ b/src/gallium/drivers/nouveau/nv50/nv50_miptree.c
+@@ -23,6 +23,7 @@
+ #include "pipe/p_state.h"
+ #include "pipe/p_defines.h"
+ #include "util/u_inlines.h"
++#include "util/u_queue.h"
+ #include "util/format/u_format.h"
+ 
+ #include "nv50/nv50_context.h"
+@@ -388,8 +389,11 @@ nv50_miptree_create(struct pipe_screen *pscreen,
+    if (mt->base.base.bind & (PIPE_BIND_CURSOR | PIPE_BIND_DISPLAY_TARGET))
+       bo_flags |= NOUVEAU_BO_CONTIG;
+ 
++   uint64_t since = switch_gl_ticks();
+    ret = nouveau_bo_new(dev, bo_flags, 4096, mt->total_size, &bo_config,
+                         &mt->base.bo);
++   switch_gl_memory += switch_gl_ticks() - since;
++   switch_gl_textures++;
+    if (ret) {
+       FREE(mt);
+       return NULL;
+diff --git a/src/gallium/drivers/nouveau/nvc0/nvc0_program.c b/src/gallium/drivers/nouveau/nvc0/nvc0_program.c
+index 4cbe3cb81844c23ca3687c1d1eced7314a755f44..4d857ff10cec32d1939d8362c04c8b63aaf49576 100644
+--- a/src/gallium/drivers/nouveau/nvc0/nvc0_program.c
++++ b/src/gallium/drivers/nouveau/nvc0/nvc0_program.c
+@@ -21,6 +21,8 @@
+  */
+ 
+ #include "pipe/p_defines.h"
++#include "tgsi/tgsi_parse.h"
++#include "util/disk_cache.h"
+ 
+ #include "compiler/nir/nir.h"
+ #include "tgsi/tgsi_ureg.h"
+@@ -568,9 +570,9 @@ nvc0_program_dump(struct nvc0_program *prog)
+ }
+ #endif
+ 
+-bool
+-nvc0_program_translate(struct nvc0_program *prog, uint16_t chipset,
+-                       struct pipe_debug_callback *debug)
++static bool
++nvc0_program_generate(struct nvc0_program *prog, uint16_t chipset,
++                      struct pipe_debug_callback *debug)
+ {
+    struct nv50_ir_prog_info *info;
+    int ret;
+@@ -732,6 +734,121 @@ out:
+    return !ret;
+ }
+ 
++/* Celeste NX: translating the fog of a mod takes 0.1 to 0.3 s of the first picture of a map. What comes out only depends on
++ * the tokens and on what the program holds before, so it is kept from one start to the next.
++ */
++unsigned nv50_ir_corrections_write(const void *relocs, const void *fixups, uint32_t *out);
++bool nv50_ir_corrections_read(const uint32_t *in, unsigned words, void **relocs, void **fixups);
++
++struct nvc0_program_kept {
++   struct nvc0_program prog; /* without its pointers */
++   uint32_t code_words;
++   uint32_t correction_words;
++   uint32_t words[0];
++};
++
++static struct nvc0_program_kept *
++nvc0_program_keep(const struct nvc0_program *prog, size_t *size)
++{
++   const unsigned corrections = nv50_ir_corrections_write(prog->relocs, prog->fixups, NULL);
++   if (!corrections || !prog->code || prog->tfb || prog->cp.syms || prog->code_size % 4)
++      return NULL;
++
++   *size = sizeof(struct nvc0_program_kept) + prog->code_size + corrections * 4;
++   struct nvc0_program_kept *kept = CALLOC(1, *size);
++   if (!kept)
++      return NULL;
++   memcpy(&kept->prog, prog, sizeof(*prog));
++   memset(&kept->prog.pipe, 0, sizeof(kept->prog.pipe));
++   kept->prog.code = NULL;
++   kept->prog.relocs = kept->prog.fixups = NULL;
++   kept->prog.mem = NULL;
++   kept->code_words = prog->code_size / 4;
++   kept->correction_words = corrections;
++   memcpy(kept->words, prog->code, prog->code_size);
++   nv50_ir_corrections_write(prog->relocs, prog->fixups, kept->words + kept->code_words);
++   return kept;
++}
++
++static bool
++nvc0_program_take(struct nvc0_program *prog, const struct nvc0_program_kept *kept, size_t size)
++{
++   void *relocs, *fixups;
++   uint32_t *code;
++
++   if (size < sizeof(*kept) || kept->code_words > size / 4 || kept->correction_words > size / 4 ||
++       size != sizeof(*kept) + (kept->code_words + (size_t)kept->correction_words) * 4 || kept->prog.code_size != kept->code_words * 4 ||
++       !(code = MALLOC(kept->prog.code_size)))
++      return false;
++   if (!nv50_ir_corrections_read(kept->words + kept->code_words, kept->correction_words, &relocs, &fixups)) {
++      FREE(code);
++      return false;
++   }
++   const struct pipe_shader_state pipe = prog->pipe;
++   memcpy(prog, &kept->prog, sizeof(*prog));
++   prog->pipe = pipe;
++   prog->code = memcpy(code, kept->words, prog->code_size);
++   prog->relocs = relocs;
++   prog->fixups = fixups;
++   return true;
++}
++
++bool
++nvc0_program_translate(struct nvc0_program *prog, uint16_t chipset,
++                       struct pipe_debug_callback *debug)
++{
++   static int check = -1;
++   struct nvc0_program_kept *kept;
++   struct nvc0_program before;
++   struct mesa_sha1 ctx;
++   cache_key key;
++   size_t size;
++
++   /* The corrections are those of this chip. */
++   if (chipset < NVISA_GM107_CHIPSET || prog->pipe.type != PIPE_SHADER_IR_TGSI || prog->type == PIPE_SHADER_COMPUTE ||
++       prog->pipe.stream_output.num_outputs || prog->code || prog->mem)
++      return nvc0_program_generate(prog, chipset, debug);
++
++   memcpy(&before, prog, sizeof(before));
++   memset(&before.pipe, 0, sizeof(before.pipe));
++   _mesa_sha1_init(&ctx);
++   _mesa_sha1_update(&ctx, "nvc0", 4);
++   _mesa_sha1_update(&ctx, &chipset, sizeof(chipset));
++   _mesa_sha1_update(&ctx, &before, sizeof(before));
++   _mesa_sha1_update(&ctx, prog->pipe.tokens, tgsi_num_tokens(prog->pipe.tokens) * sizeof(struct tgsi_token));
++   _mesa_sha1_final(&ctx, key);
++
++   kept = disk_cache_get(NULL, key, &size);
++   if (kept) {
++      /* CELESTE64_SHADER_CHECK=1: translate all the same and compare. */
++      if (check < 0)
++         check = getenv("CELESTE64_SHADER_CHECK") != NULL;
++      if (check) {
++         struct nvc0_program again;
++         size_t again_size = 0;
++         memcpy(&again, prog, sizeof(again));
++         struct nvc0_program_kept *other = nvc0_program_generate(&again, chipset, debug) ? nvc0_program_keep(&again, &again_size) : NULL;
++         printf("SHADER CHECK %s, %u bytes of code\n", other && again_size == size && !memcmp(other, kept, size) ? "same" : "DIFFERENT", kept->code_words * 4);
++         FREE(other);
++         FREE(again.code);
++         FREE(again.relocs);
++         FREE(again.fixups);
++      }
++      const bool taken = nvc0_program_take(prog, kept, size);
++      free(kept);
++      if (taken)
++         return true;
++   }
++
++   if (!nvc0_program_generate(prog, chipset, debug))
++      return false;
++   if ((kept = nvc0_program_keep(prog, &size))) {
++      disk_cache_put(NULL, key, kept, size, NULL);
++      FREE(kept);
++   }
++   return true;
++}
++
+ static inline int
+ nvc0_program_alloc_code(struct nvc0_context *nvc0, struct nvc0_program *prog)
+ {
+diff --git a/src/gallium/drivers/nouveau/nvc0/nvc0_resource.h b/src/gallium/drivers/nouveau/nvc0/nvc0_resource.h
+index 78a1d79261ea4c972e74207f77680db1d80a3a28..15ef2cfbcd1a3c375f51f7e01f114190c02f79a0 100644
+--- a/src/gallium/drivers/nouveau/nvc0/nvc0_resource.h
++++ b/src/gallium/drivers/nouveau/nvc0/nvc0_resource.h
+@@ -48,6 +48,9 @@ nvc0_miptree_surface_new(struct pipe_context *,
+ unsigned
+ nvc0_mt_zslice_offset(const struct nv50_miptree *, unsigned l, unsigned z);
+ 
++void
++nvc0_staging_clear(void);
++
+ void *
+ nvc0_miptree_transfer_map(struct pipe_context *pctx,
+                           struct pipe_resource *res,
+diff --git a/src/gallium/drivers/nouveau/nvc0/nvc0_screen.c b/src/gallium/drivers/nouveau/nvc0/nvc0_screen.c
+index 5fa47ec8266f579955a6fa68b2d51769e0aa673b..27d5b2ff37fc3cdb9d60fab501674108076e0c66 100644
+--- a/src/gallium/drivers/nouveau/nvc0/nvc0_screen.c
++++ b/src/gallium/drivers/nouveau/nvc0/nvc0_screen.c
+@@ -672,6 +672,8 @@ nvc0_screen_destroy(struct pipe_screen *pscreen)
+    if (screen->base.pushbuf)
+       screen->base.pushbuf->user_priv = NULL;
+ 
++   nvc0_staging_clear();
++
+    if (screen->blitter)
+       nvc0_blitter_destroy(screen);
+    if (screen->pm.prog) {
+diff --git a/src/gallium/drivers/nouveau/nvc0/nvc0_transfer.c b/src/gallium/drivers/nouveau/nvc0/nvc0_transfer.c
+index 74ce56a5c5593dc2087a8c0c0a65452b8fbe88e0..06dbd45f6432dad33dc31b3d6b498440bdcf989d 100644
+--- a/src/gallium/drivers/nouveau/nvc0/nvc0_transfer.c
++++ b/src/gallium/drivers/nouveau/nvc0/nvc0_transfer.c
+@@ -1,5 +1,6 @@
+ 
+ #include "util/format/u_format.h"
++#include "util/u_queue.h"
+ 
+ #include "nvc0/nvc0_context.h"
+ 
+@@ -366,6 +367,81 @@ nvc0_mt_sync(struct nvc0_context *nvc0, struct nv50_miptree *mt, unsigned usage)
+    return !mt->base.fence_wr || nouveau_fence_wait(mt->base.fence_wr, &nvc0->base.debug);
+ }
+ 
++#define STAGING_CLASSES 9 /* 16 KiB to 4 MiB */
++#define STAGING_LIMIT (16 << 20)
++
++/* One copy at a time, all on the GL thread. */
++static uint64_t switch_copy_start;
++
++struct nvc0_staging {
++   struct nvc0_staging *next;
++   struct nouveau_bo *bo;
++};
++/* Used by the thread that owns the context only, like the command buffer. */
++static struct nvc0_staging *staging_free[STAGING_CLASSES];
++static uint32_t staging_kept;
++
++static int
++nvc0_staging_class(uint64_t size)
++{
++   for (int i = 0; i < STAGING_CLASSES; ++i)
++      if (size <= (uint64_t)0x4000 << i)
++         return i;
++   return -1;
++}
++
++static int
++nvc0_staging_get(struct nouveau_device *dev, uint64_t size, struct nouveau_bo **bo)
++{
++   int class = nvc0_staging_class(size);
++   if (class < 0)
++      return nouveau_bo_new(dev, NOUVEAU_BO_GART | NOUVEAU_BO_MAP, 0, size, NULL, bo);
++
++   struct nvc0_staging *kept = staging_free[class];
++   if (kept) {
++      staging_free[class] = kept->next;
++      staging_kept -= kept->bo->size;
++      *bo = kept->bo;
++      FREE(kept);
++      return 0;
++   }
++   return nouveau_bo_new(dev, NOUVEAU_BO_GART | NOUVEAU_BO_MAP | NOUVEAU_BO_COHERENT, 0,
++                         (uint64_t)0x4000 << class, NULL, bo);
++}
++
++/* Called once the GPU has finished the copy. */
++static void
++nvc0_staging_put(void *data)
++{
++   struct nouveau_bo *bo = data;
++   int class = nvc0_staging_class(bo->size);
++   if (class >= 0 && (bo->flags & NOUVEAU_BO_COHERENT) && staging_kept + bo->size <= STAGING_LIMIT) {
++      struct nvc0_staging *kept = CALLOC_STRUCT(nvc0_staging);
++      if (kept) {
++         kept->bo = bo;
++         kept->next = staging_free[class];
++         staging_free[class] = kept;
++         staging_kept += bo->size;
++         return;
++      }
++   }
++   nouveau_bo_ref(NULL, &bo);
++}
++
++void
++nvc0_staging_clear(void)
++{
++   for (int i = 0; i < STAGING_CLASSES; ++i) {
++      while (staging_free[i]) {
++         struct nvc0_staging *kept = staging_free[i];
++         staging_free[i] = kept->next;
++         nouveau_bo_ref(NULL, &kept->bo);
++         FREE(kept);
++      }
++   }
++   staging_kept = 0;
++}
++
+ void *
+ nvc0_miptree_transfer_map(struct pipe_context *pctx,
+                           struct pipe_resource *res,
+@@ -434,8 +510,17 @@ nvc0_miptree_transfer_map(struct pipe_context *pctx,
+ 
+    size = tx->base.layer_stride;
+ 
+-   ret = nouveau_bo_new(dev, NOUVEAU_BO_GART | NOUVEAU_BO_MAP, 0,
+-                        size * tx->nlayers, NULL, &tx->rect[1].bo);
++   /* A buffer that is mapped already is returned without a wait: not for reading back. */
++   if (usage & PIPE_TRANSFER_READ)
++      ret = nouveau_bo_new(dev, NOUVEAU_BO_GART | NOUVEAU_BO_MAP, 0,
++                           (uint64_t)size * tx->nlayers, NULL, &tx->rect[1].bo);
++   else
++   {
++      uint64_t since = switch_gl_ticks();
++      ret = nvc0_staging_get(dev, (uint64_t)size * tx->nlayers, &tx->rect[1].bo);
++      switch_copy_start = switch_gl_ticks();
++      switch_gl_staging += switch_copy_start - since;
++   }
+    if (ret) {
+       pipe_resource_reference(&tx->base.resource, NULL);
+       FREE(tx);
+@@ -506,6 +591,8 @@ nvc0_miptree_transfer_unmap(struct pipe_context *pctx,
+    }
+ 
+    if (tx->base.usage & PIPE_TRANSFER_WRITE) {
++      switch_gl_copy += switch_gl_ticks() - switch_copy_start;
++      switch_gl_copied += (uint64_t)tx->base.layer_stride * tx->nlayers;
+       for (i = 0; i < tx->nlayers; ++i) {
+          nvc0->m2mf_copy_rect(nvc0, &tx->rect[0], &tx->rect[1],
+                               tx->nblocksx, tx->nblocksy);
+@@ -519,7 +606,7 @@ nvc0_miptree_transfer_unmap(struct pipe_context *pctx,
+ 
+       /* Allow the copies above to finish executing before freeing the source */
+       nouveau_fence_work(nvc0->screen->base.fence.current,
+-                         nouveau_fence_unref_bo, tx->rect[1].bo);
++                         nvc0_staging_put, tx->rect[1].bo);
+    } else {
+       nouveau_bo_ref(NULL, &tx->rect[1].bo);
+    }
+diff --git a/src/mapi/glapi/gen/gl_API.xml b/src/mapi/glapi/gen/gl_API.xml
+index d421e778091b1b82ae08c2e30d94f24afcbc46df..c9133f5ad8e72fed8d169501866cc0a7afc71c82 100644
+--- a/src/mapi/glapi/gen/gl_API.xml
++++ b/src/mapi/glapi/gen/gl_API.xml
+@@ -2172,7 +2172,7 @@
+         <glx rop="109" large="true"/>
+     </function>
+ 
+-    <function name="TexImage2D" es1="1.0" es2="2.0" no_error="true">
++    <function name="TexImage2D" es1="1.0" es2="2.0" no_error="true" marshal="custom">
+         <param name="target" type="GLenum"/>
+         <param name="level" type="GLint"/>
+         <param name="internalformat" type="GLint"/>
+@@ -2604,13 +2604,15 @@
+         <glx rop="167"/>
+     </function>
+ 
+-    <function name="PixelStoref" no_error="true">
++    <function name="PixelStoref" no_error="true"
++              marshal_call_after="_mesa_glthread_PixelStore(ctx, pname, (GLint) param);">
+         <param name="pname" type="GLenum"/>
+         <param name="param" type="GLfloat"/>
+         <glx sop="109" handcode="client"/>
+     </function>
+ 
+-    <function name="PixelStorei" es1="1.0" es2="2.0" no_error="true">
++    <function name="PixelStorei" es1="1.0" es2="2.0" no_error="true"
++              marshal_call_after="_mesa_glthread_PixelStore(ctx, pname, param);">
+         <param name="pname" type="GLenum"/>
+         <param name="param" type="GLint"/>
+         <glx sop="110" handcode="client"/>
+@@ -3325,7 +3327,7 @@
+         <glx rop="4099" large="true"/>
+     </function>
+ 
+-    <function name="TexSubImage2D" es1="1.0" es2="2.0" no_error="true">
++    <function name="TexSubImage2D" es1="1.0" es2="2.0" no_error="true" marshal="custom">
+         <param name="target" type="GLenum"/>
+         <param name="level" type="GLint"/>
+         <param name="xoffset" type="GLint"/>
+@@ -3359,7 +3361,7 @@
+         <glx sop="144"/>
+     </function>
+ 
+-    <function name="GenTextures" es1="1.0" es2="2.0" no_error="true">
++    <function name="GenTextures" es1="1.0" es2="2.0" no_error="true" marshal="custom">
+         <param name="n" type="GLsizei" counter="true"/>
+         <param name="textures" type="GLuint *" output="true" count="n"/>
+         <glx sop="145" always_array="true"/>
+@@ -5058,7 +5060,7 @@
+     <type name="sizeiptr" size="4"  unsigned="true" glx_name="CARD32"/>
+ 
+     <function name="BindBuffer" es1="1.1" es2="2.0" no_error="true"
+-              marshal_call_after="if (COMPAT) _mesa_glthread_BindBuffer(ctx, target, buffer);">
++              marshal_call_after="if (target == GL_PIXEL_UNPACK_BUFFER) ctx->GLThread.unpack_buffer = buffer; if (COMPAT) _mesa_glthread_BindBuffer(ctx, target, buffer);">
+         <param name="target" type="GLenum"/>
+         <param name="buffer" type="GLuint"/>
+         <glx ignore="true"/>
+diff --git a/src/mesa/main/glthread.c b/src/mesa/main/glthread.c
+index b8e04c9f771893f415bced0c4cf8fe717d8edc37..654d49fb1a8689a2369de3a795bb8fe5e6d2f796 100644
+--- a/src/mesa/main/glthread.c
++++ b/src/mesa/main/glthread.c
+@@ -61,6 +61,12 @@ glthread_unmarshal_batch(void *job, int thread_index)
+ 
+    assert(pos == used);
+    batch->used = 0;
++
++   if (batch->after) {
++      void (*after)(void *) = batch->after;
++      batch->after = NULL;
++      after(batch->after_data);
++   }
+ }
+ 
+ static void
+@@ -80,7 +86,7 @@ _mesa_glthread_init(struct gl_context *ctx)
+    assert(!glthread->enabled);
+ 
+    if (!util_queue_init(&glthread->queue, "gl", MARSHAL_MAX_BATCHES - 2,
+-                        1, 0)) {
++                        1, UTIL_QUEUE_INIT_ONE_PRODUCER)) {
+       return;
+    }
+ 
+@@ -113,6 +119,7 @@ _mesa_glthread_init(struct gl_context *ctx)
+    util_queue_fence_init(&fence);
+    util_queue_add_job(&glthread->queue, ctx, &fence,
+                       glthread_thread_initialization, NULL, 0);
++   util_queue_kick(&glthread->queue);
+    util_queue_fence_wait(&fence);
+    util_queue_fence_destroy(&fence);
+ }
+@@ -170,6 +177,18 @@ _mesa_glthread_disable(struct gl_context *ctx, const char *func)
+    _mesa_glthread_restore_dispatch(ctx, func);
+ }
+ 
++/* The queue holds two jobs less than there are batches, and one runs: one of the others is always free. */
++static void
++glthread_next_batch(struct glthread_state *glthread)
++{
++   unsigned i = 0;
++   glthread->last = glthread->next;
++   while (i == glthread->last || !util_queue_fence_is_signalled(&glthread->batches[i].fence))
++      i = (i + 1) % MARSHAL_MAX_BATCHES;
++   glthread->next = i;
++   glthread->next_batch = &glthread->batches[i];
++}
++
+ void
+ _mesa_glthread_flush_batch(struct gl_context *ctx)
+ {
+@@ -196,9 +215,7 @@ _mesa_glthread_flush_batch(struct gl_context *ctx)
+ 
+    util_queue_add_job(&glthread->queue, next, &next->fence,
+                       glthread_unmarshal_batch, NULL, 0);
+-   glthread->last = glthread->next;
+-   glthread->next = (glthread->next + 1) % MARSHAL_MAX_BATCHES;
+-   glthread->next_batch = &glthread->batches[glthread->next];
++   glthread_next_batch(glthread);
+ }
+ 
+ /**
+@@ -227,6 +244,7 @@ _mesa_glthread_finish(struct gl_context *ctx)
+    bool synced = false;
+ 
+    if (!util_queue_fence_is_signalled(&last->fence)) {
++      util_queue_kick(&glthread->queue);
+       util_queue_fence_wait(&last->fence);
+       synced = true;
+    }
+@@ -259,3 +277,25 @@ _mesa_glthread_finish_before(struct gl_context *ctx, const char *func)
+    /* Uncomment this if you want to know where glthread syncs. */
+    /*printf("fallback to sync: %s\n", func);*/
+ }
++
++/**
++ * Queue the current batch, then a function for the worker to call.
++ * Returns false, with nothing done, if there is no worker.
++ */
++bool
++_mesa_glthread_run(struct gl_context *ctx, void (*func)(void *), void *data)
++{
++   struct glthread_state *glthread = &ctx->GLThread;
++   if (!glthread->enabled)
++      return false;
++
++   struct glthread_batch *next = glthread->next_batch;
++   next->after = func;
++   next->after_data = data;
++   p_atomic_add(&glthread->stats.num_offloaded_items, next->used);
++   util_queue_add_job(&glthread->queue, next, &next->fence,
++                      glthread_unmarshal_batch, NULL, 0);
++   util_queue_kick(&glthread->queue);
++   glthread_next_batch(glthread);
++   return true;
++}
+diff --git a/src/mesa/main/glthread.h b/src/mesa/main/glthread.h
+index a50b2f87ceb4e3d97021e6b02386106591e1345e..dd0f4863923c5e3affaae54c9e9dbd23175857a8 100644
+--- a/src/mesa/main/glthread.h
++++ b/src/mesa/main/glthread.h
+@@ -33,7 +33,7 @@
+  *   chance of experiencing CPU cache thrashing
+  * but it should be high enough so that u_queue overhead remains negligible.
+  */
+-#define MARSHAL_MAX_CMD_SIZE (8 * 1024)
++#define MARSHAL_MAX_CMD_SIZE (32 * 1024)
+ 
+ /* The number of batch slots in memory.
+  *
+@@ -41,7 +41,7 @@
+  * waiting batches. There must be at least 1 slot for a waiting batch,
+  * so the minimum number of batches is 3.
+  */
+-#define MARSHAL_MAX_BATCHES 8
++#define MARSHAL_MAX_BATCHES 32
+ 
+ #include <inttypes.h>
+ #include <stdbool.h>
+@@ -71,6 +71,10 @@ struct glthread_batch
+    /** Amount of data used by batch commands, in bytes. */
+    int used;
+ 
++   /** Called by the worker after the commands, if set. */
++   void (*after)(void *data);
++   void *after_data;
++
+    /** Data contained in the command buffer. */
+ #ifdef _MSC_VER
+    __declspec(align(8))
+@@ -113,6 +117,22 @@ struct glthread_state
+    /** Currently-bound buffer object IDs. */
+    GLuint CurrentArrayBufferName;
+    GLuint CurrentDrawIndirectBufferName;
++
++   /** What the images in memory look like: only the usual layout is copied for the worker. */
++   GLuint unpack_buffer;
++   GLint unpack_alignment; /* 0 until set, which means 4 */
++   unsigned unpack_unusual; /* one bit for each other setting in use */
++
++   /** Texture names made in advance, and the next ones: asked for early, the worker has them long before they are needed. */
++   GLuint names[512];
++   GLuint more_names[512];
++   unsigned num_names;
++   bool more_asked;
++   int more_ready;
++
++   /** Bytes of the copies: not read by the worker yet, and in batches not submitted yet. */
++   int pixels_waiting;
++   int pixels_batched;
+ };
+ 
+ void _mesa_glthread_init(struct gl_context *ctx);
+@@ -121,9 +141,11 @@ void _mesa_glthread_destroy(struct gl_context *ctx);
+ void _mesa_glthread_restore_dispatch(struct gl_context *ctx, const char *func);
+ void _mesa_glthread_disable(struct gl_context *ctx, const char *func);
+ void _mesa_glthread_flush_batch(struct gl_context *ctx);
++bool _mesa_glthread_run(struct gl_context *ctx, void (*func)(void *), void *data);
+ void _mesa_glthread_finish(struct gl_context *ctx);
+ void _mesa_glthread_finish_before(struct gl_context *ctx, const char *func);
+ 
++void _mesa_glthread_PixelStore(struct gl_context *ctx, GLenum pname, GLint param);
+ void _mesa_glthread_BindBuffer(struct gl_context *ctx, GLenum target,
+                                GLuint buffer);
+ void _mesa_glthread_DeleteBuffers(struct gl_context *ctx, GLsizei n,
+diff --git a/src/mesa/main/glthread_bufferobj.c b/src/mesa/main/glthread_bufferobj.c
+index 2a9c913cdfc5a981e810260200ff2717bbb181ec..b56a46710e963f62f2cabc8db388b24657122b50 100644
+--- a/src/mesa/main/glthread_bufferobj.c
++++ b/src/mesa/main/glthread_bufferobj.c
+@@ -215,6 +215,43 @@ _mesa_marshal_NamedBufferDataEXT(GLuint buffer, GLsizeiptr size,
+ 
+ 
+ /* BufferSubData: marshalled asynchronously */
++#define COPY_MAX (8 << 20)     /* one copy */
++#define COPIES_MAX (32 << 20) /* all of them */
++
++/* A copy of the data for the worker, or NULL if it has to be read now. */
++static void *
++glthread_copy(struct gl_context *ctx, const void *data, int64_t size)
++{
++   struct glthread_state *glthread = &ctx->GLThread;
++   if (size <= 0 || size > COPY_MAX || p_atomic_read(&glthread->pixels_waiting) + size > COPIES_MAX)
++      return NULL;
++   void *copy = malloc(size);
++   if (!copy)
++      return NULL;
++   memcpy(copy, data, size);
++   p_atomic_add(&glthread->pixels_waiting, (int) size);
++   return copy;
++}
++
++static void
++glthread_free_copy(struct gl_context *ctx, void *copy, int64_t size)
++{
++   free(copy);
++   p_atomic_add(&ctx->GLThread.pixels_waiting, -(int) size);
++}
++
++/* The commands are small: do not wait for a full batch before the worker starts to upload. */
++static void
++glthread_copy_queued(struct gl_context *ctx, int64_t size)
++{
++   struct glthread_state *glthread = &ctx->GLThread;
++   glthread->pixels_batched += (int) size;
++   if (glthread->pixels_batched >= (64 << 10)) {
++      glthread->pixels_batched = 0;
++      _mesa_glthread_flush_batch(ctx);
++   }
++}
++
+ struct marshal_cmd_BufferSubData
+ {
+    struct marshal_cmd_base cmd_base;
+@@ -223,9 +260,31 @@ struct marshal_cmd_BufferSubData
+    GLsizeiptr size;
+    bool named;
+    bool ext_dsa;
+-   /* Next size bytes are GLubyte data[size] */
++   int sprites; /* Positive: that many images of SpriteBatch follow, see host/sprites.c. Negative: that many struct sprite_run */
++   void *copy; /* A copy to free, or NULL: next size bytes are GLubyte data[size] */
+ };
+ 
++/* The most images in one command, 64 bytes each. An image is four vertices, 96 bytes. */
++#define SPRITES_MAX 480
++extern void CelesteSprites(void *vertices, const void *records, int count);
++void CelesteSpriteData(GLintptr offset, const void *records, int count);
++
++/* Images that follow each other in the vertex buffer and have the same texture: one draw. */
++struct sprite_run { GLuint texture; GLint first; GLint count; };
++#define RUNS_MAX 256
++void CelesteSpriteRuns(const struct sprite_run *runs, int count, GLenum type);
++
++static void
++draw_sprite_runs(struct gl_context *ctx, const struct sprite_run *runs, int count, GLenum type)
++{
++   for (int i = 0; i < count; i++) {
++      CALL_BindTexture(ctx->CurrentServerDispatch, (GL_TEXTURE_2D, runs[i].texture));
++      CALL_DrawRangeElementsBaseVertex(ctx->CurrentServerDispatch,
++                                       (GL_TRIANGLES, 0, runs[i].count * 4 - 1, runs[i].count * 6, type, NULL, runs[i].first * 4));
++   }
++}
++static uint8_t sprite_vertices[SPRITES_MAX * 96] __attribute__((aligned(64)));
++
+ void
+ _mesa_unmarshal_BufferSubData(struct gl_context *ctx,
+                               const struct marshal_cmd_BufferSubData *cmd)
+@@ -233,7 +292,18 @@ _mesa_unmarshal_BufferSubData(struct gl_context *ctx,
+    const GLenum target_or_name = cmd->target_or_name;
+    const GLintptr offset = cmd->offset;
+    const GLsizeiptr size = cmd->size;
+-   const void *data = (const void *) (cmd + 1);
++   const void *data = cmd->copy ? cmd->copy : (const void *) (cmd + 1);
++
++   if (cmd->sprites < 0) {
++      draw_sprite_runs(ctx, (const struct sprite_run *) (cmd + 1), -cmd->sprites, target_or_name);
++      return;
++   }
++   if (cmd->sprites) {
++      CelesteSprites(sprite_vertices, cmd + 1, cmd->sprites);
++      CALL_BufferSubData(ctx->CurrentServerDispatch,
++                         (target_or_name, offset, size, sprite_vertices));
++      return;
++   }
+ 
+    if (cmd->ext_dsa) {
+       CALL_NamedBufferSubDataEXT(ctx->CurrentServerDispatch,
+@@ -245,6 +315,8 @@ _mesa_unmarshal_BufferSubData(struct gl_context *ctx,
+       CALL_BufferSubData(ctx->CurrentServerDispatch,
+                          (target_or_name, offset, size, data));
+    }
++   if (cmd->copy)
++      glthread_free_copy(ctx, cmd->copy, size);
+ }
+ 
+ void
+@@ -269,6 +341,13 @@ _mesa_marshal_BufferSubData_merged(GLuint target_or_name, GLintptr offset,
+    GET_CURRENT_CONTEXT(ctx);
+    size_t cmd_size = sizeof(struct marshal_cmd_BufferSubData) + size;
+ 
++   void *copy = NULL;
++   if (size > 0 && cmd_size > MARSHAL_MAX_CMD_SIZE && data && !named) {
++      copy = glthread_copy(ctx, data, size);
++      if (copy)
++         cmd_size = sizeof(struct marshal_cmd_BufferSubData);
++   }
++
+    if (unlikely(size < 0 || size > INT_MAX || cmd_size < 0 ||
+                 cmd_size > MARSHAL_MAX_CMD_SIZE || !data ||
+                 (named && target_or_name == 0))) {
+@@ -291,6 +370,12 @@ _mesa_marshal_BufferSubData_merged(GLuint target_or_name, GLintptr offset,
+    cmd->size = size;
+    cmd->named = named;
+    cmd->ext_dsa = ext_dsa;
++   cmd->sprites = 0;
++   cmd->copy = copy;
++   if (copy) {
++      glthread_copy_queued(ctx, size);
++      return;
++   }
+ 
+    char *variable_data = (char *) (cmd + 1);
+    memcpy(variable_data, data, size);
+@@ -319,3 +404,234 @@ _mesa_marshal_NamedBufferSubDataEXT(GLuint buffer, GLintptr offset,
+    _mesa_marshal_BufferSubData_merged(buffer, offset, size, data, true,
+                                       true, "NamedBufferSubDataEXT");
+ }
++
++void
++_mesa_glthread_PixelStore(struct gl_context *ctx, GLenum pname, GLint param)
++{
++   struct glthread_state *glthread = &ctx->GLThread;
++   unsigned bit;
++
++   switch (pname) {
++   case GL_UNPACK_ALIGNMENT:
++      glthread->unpack_alignment = param;
++      return;
++   case GL_UNPACK_ROW_LENGTH: bit = 1; break;
++   case GL_UNPACK_SKIP_ROWS: bit = 2; break;
++   case GL_UNPACK_SKIP_PIXELS: bit = 4; break;
++   case GL_UNPACK_IMAGE_HEIGHT: bit = 8; break;
++   case GL_UNPACK_SKIP_IMAGES: bit = 16; break;
++   case GL_UNPACK_SWAP_BYTES: bit = 32; break;
++   case GL_UNPACK_LSB_FIRST: bit = 64; break;
++   default:
++      return;
++   }
++   if (param)
++      glthread->unpack_unusual |= bit;
++   else
++      glthread->unpack_unusual &= ~bit;
++}
++
++struct marshal_cmd_TexImage2D
++{
++   struct marshal_cmd_base cmd_base;
++   GLenum target, format, type;
++   GLint level, internalformat, border;
++   GLsizei width, height;
++};
++
++void
++_mesa_unmarshal_TexImage2D(struct gl_context *ctx,
++                           const struct marshal_cmd_TexImage2D *cmd)
++{
++   CALL_TexImage2D(ctx->CurrentServerDispatch,
++                   (cmd->target, cmd->level, cmd->internalformat, cmd->width,
++                    cmd->height, cmd->border, cmd->format, cmd->type, NULL));
++}
++
++void GLAPIENTRY
++_mesa_marshal_TexImage2D(GLenum target, GLint level, GLint internalformat,
++                         GLsizei width, GLsizei height, GLint border,
++                         GLenum format, GLenum type, const GLvoid *pixels)
++{
++   GET_CURRENT_CONTEXT(ctx);
++
++   if (pixels || ctx->GLThread.unpack_buffer) {
++      _mesa_glthread_finish_before(ctx, "TexImage2D");
++      CALL_TexImage2D(ctx->CurrentServerDispatch,
++                      (target, level, internalformat, width, height, border,
++                       format, type, pixels));
++      return;
++   }
++
++   struct marshal_cmd_TexImage2D *cmd =
++      _mesa_glthread_allocate_command(ctx, DISPATCH_CMD_TexImage2D, sizeof(*cmd));
++   cmd->target = target;
++   cmd->format = format;
++   cmd->type = type;
++   cmd->level = level;
++   cmd->internalformat = internalformat;
++   cmd->border = border;
++   cmd->width = width;
++   cmd->height = height;
++}
++
++struct marshal_cmd_TexSubImage2D
++{
++   struct marshal_cmd_base cmd_base;
++   GLenum target, format, type;
++   GLint level, xoffset, yoffset;
++   GLsizei width, height;
++   void *copy;
++};
++
++void
++_mesa_unmarshal_TexSubImage2D(struct gl_context *ctx,
++                              const struct marshal_cmd_TexSubImage2D *cmd)
++{
++   CALL_TexSubImage2D(ctx->CurrentServerDispatch,
++                      (cmd->target, cmd->level, cmd->xoffset, cmd->yoffset,
++                       cmd->width, cmd->height, cmd->format, cmd->type, cmd->copy));
++   glthread_free_copy(ctx, cmd->copy, (int64_t) cmd->width * cmd->height * 4);
++}
++
++void GLAPIENTRY
++_mesa_marshal_TexSubImage2D(GLenum target, GLint level, GLint xoffset,
++                            GLint yoffset, GLsizei width, GLsizei height,
++                            GLenum format, GLenum type, const GLvoid *pixels)
++{
++   GET_CURRENT_CONTEXT(ctx);
++   const struct glthread_state *glthread = &ctx->GLThread;
++   void *copy = NULL;
++
++   /* Four bytes for each pixel, one row right after the other. */
++   if (pixels && width > 0 && height > 0 && type == GL_UNSIGNED_BYTE &&
++       (format == GL_RGBA || format == GL_BGRA) && !glthread->unpack_buffer &&
++       !glthread->unpack_unusual && glthread->unpack_alignment <= 4)
++      copy = glthread_copy(ctx, pixels, (int64_t) width * height * 4);
++
++   if (!copy) {
++      _mesa_glthread_finish_before(ctx, "TexSubImage2D");
++      CALL_TexSubImage2D(ctx->CurrentServerDispatch,
++                         (target, level, xoffset, yoffset, width, height,
++                          format, type, pixels));
++      return;
++   }
++
++   struct marshal_cmd_TexSubImage2D *cmd =
++      _mesa_glthread_allocate_command(ctx, DISPATCH_CMD_TexSubImage2D, sizeof(*cmd));
++   cmd->target = target;
++   cmd->format = format;
++   cmd->type = type;
++   cmd->level = level;
++   cmd->xoffset = xoffset;
++   cmd->yoffset = yoffset;
++   cmd->width = width;
++   cmd->height = height;
++   cmd->copy = copy;
++   glthread_copy_queued(ctx, (int64_t) width * height * 4);
++}
++
++/** For the reserve only. */
++struct marshal_cmd_GenTextures
++{
++   struct marshal_cmd_base cmd_base;
++};
++
++void
++_mesa_unmarshal_GenTextures(struct gl_context *ctx,
++                            const struct marshal_cmd_GenTextures *cmd)
++{
++   struct glthread_state *glthread = &ctx->GLThread;
++
++   CALL_GenTextures(ctx->CurrentServerDispatch,
++                    (ARRAY_SIZE(glthread->more_names), glthread->more_names));
++   __atomic_store_n(&glthread->more_ready, 1, __ATOMIC_RELEASE);
++}
++
++void GLAPIENTRY
++_mesa_marshal_GenTextures(GLsizei n, GLuint *textures)
++{
++   GET_CURRENT_CONTEXT(ctx);
++   struct glthread_state *glthread = &ctx->GLThread;
++
++   if (n == 1 && textures) {
++      if (!glthread->num_names) {
++         if (!glthread->more_asked || !__atomic_load_n(&glthread->more_ready, __ATOMIC_ACQUIRE))
++            _mesa_glthread_finish_before(ctx, "GenTextures");
++         if (glthread->more_asked) {
++            memcpy(glthread->names, glthread->more_names, sizeof(glthread->names));
++            glthread->more_asked = false;
++            glthread->more_ready = 0;
++         } else {
++            CALL_GenTextures(ctx->CurrentServerDispatch,
++                             (ARRAY_SIZE(glthread->names), glthread->names));
++         }
++         glthread->num_names = ARRAY_SIZE(glthread->names);
++      }
++      *textures = glthread->names[--glthread->num_names];
++      if (!glthread->more_asked) {
++         glthread->more_asked = true;
++         _mesa_glthread_allocate_command(ctx, DISPATCH_CMD_GenTextures,
++                                         sizeof(struct marshal_cmd_GenTextures));
++      }
++      return;
++   }
++
++   _mesa_glthread_finish_before(ctx, "GenTextures");
++   CALL_GenTextures(ctx->CurrentServerDispatch, (n, textures));
++}
++
++/* Draws that only differ by their texture and their first image. Everything else, an index buffer included, is already bound. */
++void
++CelesteSpriteRuns(const struct sprite_run *runs, int count, GLenum type)
++{
++   GET_CURRENT_CONTEXT(ctx);
++   if (!ctx->GLThread.enabled || _mesa_glthread_has_non_vbo_vertices_or_indices(ctx)) {
++      if (ctx->GLThread.enabled)
++         _mesa_glthread_finish_before(ctx, "SpriteRuns");
++      draw_sprite_runs(ctx, runs, count, type);
++      return;
++   }
++   while (count > 0) {
++      int part = MIN2(count, RUNS_MAX);
++      struct marshal_cmd_BufferSubData *cmd =
++         _mesa_glthread_allocate_command(ctx, DISPATCH_CMD_BufferSubData,
++                                         sizeof(struct marshal_cmd_BufferSubData) + part * sizeof(*runs));
++      cmd->target_or_name = type;
++      cmd->sprites = -part;
++      cmd->copy = NULL;
++      memcpy(cmd + 1, runs, part * sizeof(*runs));
++      runs += part;
++      count -= part;
++   }
++}
++
++/* The images of SpriteBatch, to the bound GL_ARRAY_BUFFER: the worker makes the vertices. */
++void
++CelesteSpriteData(GLintptr offset, const void *records, int count)
++{
++   GET_CURRENT_CONTEXT(ctx);
++   while (count > 0) {
++      int part = MIN2(count, SPRITES_MAX);
++      if (ctx->GLThread.enabled) {
++         struct marshal_cmd_BufferSubData *cmd =
++            _mesa_glthread_allocate_command(ctx, DISPATCH_CMD_BufferSubData,
++                                            sizeof(struct marshal_cmd_BufferSubData) + part * 64);
++         cmd->target_or_name = GL_ARRAY_BUFFER;
++         cmd->offset = offset;
++         cmd->size = part * 96;
++         cmd->named = false;
++         cmd->ext_dsa = false;
++         cmd->sprites = part;
++         cmd->copy = NULL;
++         memcpy(cmd + 1, records, part * 64);
++      } else {
++         CelesteSprites(sprite_vertices, records, part);
++         CALL_BufferSubData(ctx->CurrentServerDispatch,
++                            (GL_ARRAY_BUFFER, offset, part * 96, sprite_vertices));
++      }
++      offset += part * 96;
++      records = (const uint8_t *) records + part * 64;
++      count -= part;
++   }
++}
+diff --git a/src/mesa/state_tracker/st_cb_fbo.c b/src/mesa/state_tracker/st_cb_fbo.c
+index 2455a351c49a65108f757a06a2a29b934a3da878..0440619e9d1b0d18adbfe38fc09f90fa49f4e588 100644
+--- a/src/mesa/state_tracker/st_cb_fbo.c
++++ b/src/mesa/state_tracker/st_cb_fbo.c
+@@ -459,6 +459,15 @@ st_update_renderbuffer_surface(struct st_context *st,
+    struct pipe_context *pipe = st->pipe;
+    struct pipe_resource *resource = strb->texture;
+    const struct st_texture_object *stTexObj = NULL;
++
++   /* Horizon port: there was no memory for this image. Nothing is drawn, instead of a crash. */
++   if (!resource) {
++      pipe_surface_release(pipe, &strb->surface_srgb);
++      pipe_surface_release(pipe, &strb->surface_linear);
++      strb->surface = NULL;
++      return;
++   }
++
+    unsigned rtt_width = strb->Base.Width;
+    unsigned rtt_height = strb->Base.Height;
+    unsigned rtt_depth = strb->Base.Depth;
+diff --git a/src/mesa/state_tracker/st_context.c b/src/mesa/state_tracker/st_context.c
+index 848d075dd411d064ddf3c9d7fdc3d8d7e79ad7a4..b37b41d5057ccfd1219de0091e16b3447420e95b 100644
+--- a/src/mesa/state_tracker/st_context.c
++++ b/src/mesa/state_tracker/st_context.c
+@@ -1076,10 +1076,8 @@ st_destroy_context(struct st_context *st)
+     */
+    _mesa_make_current(ctx, NULL, NULL);
+ 
+-#ifndef __SWITCH__
+    /* This must be called first so that glthread has a chance to finish */
+    _mesa_glthread_destroy(ctx);
+-#endif
+ 
+    _mesa_HashWalk(ctx->Shared->TexObjects, destroy_tex_sampler_cb, st);
+ 
+diff --git a/src/mesa/state_tracker/st_gl_api.h b/src/mesa/state_tracker/st_gl_api.h
+index 55ad778c97d297b872073ae0d5204120f4f16654..74108c6c917bf234b7d7965d19c8a80c9d74968c 100644
+--- a/src/mesa/state_tracker/st_gl_api.h
++++ b/src/mesa/state_tracker/st_gl_api.h
+@@ -2,6 +2,12 @@
+ #ifndef ST_GL_API_H
+ #define ST_GL_API_H
+ 
++#include <stdbool.h>
++
+ struct st_api *st_gl_api_create(void);
+ 
++/* Have the GL worker call a function after every command so far; false if there is no worker. */
++struct st_context_iface;
++bool st_thread_run(struct st_context_iface *stctxi, void (*func)(void *), void *data);
++
+ #endif
+diff --git a/src/mesa/state_tracker/st_manager.c b/src/mesa/state_tracker/st_manager.c
+index b96e7931d3b218a4d8eb4e17c6ec824953914c6e..28b3478118ce4c0a6d76ebd91f9a442efc820cb0 100644
+--- a/src/mesa/state_tracker/st_manager.c
++++ b/src/mesa/state_tracker/st_manager.c
+@@ -994,10 +994,8 @@ st_api_create_context(struct st_api *stapi, struct st_manager *smapi,
+    st->iface.teximage = st_context_teximage;
+    st->iface.copy = st_context_copy;
+    st->iface.share = st_context_share;
+-#ifndef __SWITCH__
+    st->iface.start_thread = st_start_thread;
+    st->iface.thread_finish = st_thread_finish;
+-#endif
+    st->iface.st_context_private = (void *) smapi;
+    st->iface.cso_context = st->cso_context;
+    st->iface.pipe = st->pipe;
+@@ -1324,3 +1322,9 @@ st_gl_api_create(void)
+ {
+    return (struct st_api *) &st_gl_api;
+ }
++
++bool
++st_thread_run(struct st_context_iface *stctxi, void (*func)(void *), void *data)
++{
++   return _mesa_glthread_run(((struct st_context *) stctxi)->ctx, func, data);
++}
+diff --git a/src/util/disk_cache.c b/src/util/disk_cache.c
+index a92d621927a857f262e15ea100db65a513b755f2..fd05d6ef01b2cdb2eb8fd25462b7b4b08dafe572 100644
+--- a/src/util/disk_cache.c
++++ b/src/util/disk_cache.c
+@@ -21,7 +21,77 @@
+  * IN THE SOFTWARE.
+  */
+ 
+-#ifdef ENABLE_SHADER_CACHE
++#ifdef __SWITCH__
++
++/* Celeste NX keeps them in two files, see host/shaders.c. There is one screen, so one cache. */
++#include <stdlib.h>
++#include "util/disk_cache.h"
++
++bool CelesteShadersOpen(void);
++bool CelesteShaderKnown(const uint8_t *key);
++void *CelesteShaderGet(const uint8_t *key, size_t *size);
++void CelesteShaderPut(const uint8_t *key, const void *data, size_t size);
++void CelesteShaderForget(const uint8_t *key);
++
++struct disk_cache { int unused; };
++
++struct disk_cache *
++disk_cache_create(const char *gpu_name, const char *timestamp, uint64_t driver_flags)
++{
++   static struct disk_cache cache;
++   return CelesteShadersOpen() ? &cache : NULL;
++}
++
++void disk_cache_destroy(struct disk_cache *cache) { }
++void disk_cache_wait_for_idle(struct disk_cache *cache) { }
++
++void
++disk_cache_remove(struct disk_cache *cache, const cache_key key)
++{
++   CelesteShaderForget(key);
++}
++
++void
++disk_cache_put(struct disk_cache *cache, const cache_key key, const void *data, size_t size,
++               struct cache_item_metadata *cache_item_metadata)
++{
++   CelesteShaderPut(key, data, size);
++}
++
++void *
++disk_cache_get(struct disk_cache *cache, const cache_key key, size_t *size)
++{
++   size_t found = 0;
++   void *data = CelesteShaderGet(key, &found);
++   if (size)
++      *size = found;
++   return data;
++}
++
++void
++disk_cache_put_key(struct disk_cache *cache, const cache_key key)
++{
++   CelesteShaderPut(key, NULL, 0);
++}
++
++bool
++disk_cache_has_key(struct disk_cache *cache, const cache_key key)
++{
++   return CelesteShaderKnown(key);
++}
++
++void
++disk_cache_compute_key(struct disk_cache *cache, const void *data, size_t size, cache_key key)
++{
++   _mesa_sha1_compute(data, size, key);
++}
++
++void
++disk_cache_set_callbacks(struct disk_cache *cache, disk_cache_put_cb put, disk_cache_get_cb get)
++{
++}
++
++#elif defined(ENABLE_SHADER_CACHE)
+ 
+ #include <ctype.h>
+ #include <ftw.h>
+diff --git a/src/util/u_queue.c b/src/util/u_queue.c
+index 4049a4c7692e90655d3020e12da35c277531ae86..183dbc71ed3e848cd1821559aa191f77faaf42cf 100644
+--- a/src/util/u_queue.c
++++ b/src/util/u_queue.c
+@@ -149,8 +149,9 @@ void
+ util_queue_fence_signal(struct util_queue_fence *fence)
+ {
+    mtx_lock(&fence->mutex);
+-   fence->signalled = true;
+-   cnd_broadcast(&fence->cond);
++   __atomic_store_n(&fence->signalled, true, __ATOMIC_RELEASE);
++   if (fence->waiters)
++      cnd_broadcast(&fence->cond);
+    mtx_unlock(&fence->mutex);
+ }
+ 
+@@ -158,8 +159,10 @@ void
+ _util_queue_fence_wait(struct util_queue_fence *fence)
+ {
+    mtx_lock(&fence->mutex);
++   fence->waiters++;
+    while (!fence->signalled)
+       cnd_wait(&fence->cond, &fence->mutex);
++   fence->waiters--;
+    mtx_unlock(&fence->mutex);
+ }
+ 
+@@ -186,10 +189,12 @@ _util_queue_fence_wait_timeout(struct util_queue_fence *fence,
+       }
+ 
+       mtx_lock(&fence->mutex);
++      fence->waiters++;
+       while (!fence->signalled) {
+          if (cnd_timedwait(&fence->cond, &fence->mutex, &ts) != thrd_success)
+             break;
+       }
++      fence->waiters--;
+       mtx_unlock(&fence->mutex);
+    }
+ 
+@@ -236,6 +241,73 @@ struct thread_input {
+    int thread_index;
+ };
+ 
++uint64_t switch_gl_idle, switch_gl_fence, switch_gl_buffer;
++uint64_t switch_gl_memory, switch_gl_staging, switch_gl_copy, switch_gl_copied, switch_gl_textures;
++
++/* num_queued is the only thing both threads change: a job is written before it is counted, and cleared before it is
++ * no longer counted. A thread announces that it sleeps, then looks at the count again; the other one changes the count,
++ * then looks whether somebody sleeps. Sequentially consistent accesses make sure that at least one sees the other. */
++static void
++one_producer_wake(struct util_queue *queue, cnd_t *cond)
++{
++   /* Until the sleeper has really released the lock, a signal would be lost. */
++   mtx_lock(&queue->lock);
++   mtx_unlock(&queue->lock);
++   cnd_signal(cond);
++}
++
++static void
++one_producer_add(struct util_queue *queue, const struct util_queue_job *job)
++{
++   if (__atomic_load_n(&queue->num_queued, __ATOMIC_ACQUIRE) == queue->max_jobs) {
++      mtx_lock(&queue->lock);
++      __atomic_store_n(&queue->space_waiters, 1, __ATOMIC_SEQ_CST);
++      while (__atomic_load_n(&queue->num_queued, __ATOMIC_SEQ_CST) == queue->max_jobs)
++         cnd_wait(&queue->has_space_cond, &queue->lock);
++      __atomic_store_n(&queue->space_waiters, 0, __ATOMIC_SEQ_CST);
++      mtx_unlock(&queue->lock);
++   }
++
++   queue->jobs[queue->write_idx] = *job;
++   queue->write_idx = (queue->write_idx + 1) % queue->max_jobs;
++   __atomic_add_fetch(&queue->num_queued, 1, __ATOMIC_SEQ_CST);
++   if (__atomic_load_n(&queue->job_waiters, __ATOMIC_SEQ_CST) && __atomic_load_n(&queue->num_queued, __ATOMIC_RELAXED) >= 4)
++      one_producer_wake(queue, &queue->has_queued_cond);
++}
++
++void
++util_queue_kick(struct util_queue *queue)
++{
++   if (__atomic_load_n(&queue->job_waiters, __ATOMIC_SEQ_CST) && __atomic_load_n(&queue->num_queued, __ATOMIC_SEQ_CST))
++      one_producer_wake(queue, &queue->has_queued_cond);
++}
++
++/* False when the thread has to end. */
++static bool
++one_producer_take(struct util_queue *queue, struct util_queue_job *job)
++{
++   if (__atomic_load_n(&queue->num_queued, __ATOMIC_ACQUIRE) == 0) {
++      uint64_t start = switch_gl_ticks();
++      mtx_lock(&queue->lock);
++      __atomic_store_n(&queue->job_waiters, 1, __ATOMIC_SEQ_CST);
++      while (__atomic_load_n(&queue->num_threads, __ATOMIC_RELAXED) && __atomic_load_n(&queue->num_queued, __ATOMIC_SEQ_CST) == 0)
++         cnd_wait(&queue->has_queued_cond, &queue->lock);
++      __atomic_store_n(&queue->job_waiters, 0, __ATOMIC_SEQ_CST);
++      mtx_unlock(&queue->lock);
++      switch_gl_idle += switch_gl_ticks() - start;
++   }
++   if (!__atomic_load_n(&queue->num_threads, __ATOMIC_RELAXED))
++      return false;
++
++   *job = queue->jobs[queue->read_idx];
++   memset(&queue->jobs[queue->read_idx], 0, sizeof(struct util_queue_job));
++   queue->read_idx = (queue->read_idx + 1) % queue->max_jobs;
++   __atomic_sub_fetch(&queue->num_queued, 1, __ATOMIC_SEQ_CST);
++   if (__atomic_load_n(&queue->space_waiters, __ATOMIC_SEQ_CST))
++      one_producer_wake(queue, &queue->has_space_cond);
++   return true;
++}
++
+ static int
+ util_queue_thread_func(void *input)
+ {
+@@ -267,12 +339,20 @@ util_queue_thread_func(void *input)
+    while (1) {
+       struct util_queue_job job;
+ 
++      if (queue->flags & UTIL_QUEUE_INIT_ONE_PRODUCER) {
++         if (!one_producer_take(queue, &job))
++            break;
++      } else {
+       mtx_lock(&queue->lock);
+       assert(queue->num_queued >= 0 && queue->num_queued <= queue->max_jobs);
+ 
+       /* wait if the queue is empty */
+       while (thread_index < queue->num_threads && queue->num_queued == 0)
++      {
++         queue->job_waiters++;
+          cnd_wait(&queue->has_queued_cond, &queue->lock);
++         queue->job_waiters--;
++      }
+ 
+       /* only kill threads that are above "num_threads" */
+       if (thread_index >= queue->num_threads) {
+@@ -285,10 +365,13 @@ util_queue_thread_func(void *input)
+       queue->read_idx = (queue->read_idx + 1) % queue->max_jobs;
+ 
+       queue->num_queued--;
+-      cnd_signal(&queue->has_space_cond);
+       if (job.job)
+          queue->total_jobs_size -= job.job_size;
++      bool wake = queue->space_waiters > 0;
+       mtx_unlock(&queue->lock);
++      if (wake)
++         cnd_signal(&queue->has_space_cond);
++      }
+ 
+       if (job.job) {
+          job.execute(job.job, thread_index);
+@@ -523,6 +606,15 @@ util_queue_add_job(struct util_queue *queue,
+ {
+    struct util_queue_job *ptr;
+ 
++   if (queue->flags & UTIL_QUEUE_INIT_ONE_PRODUCER) {
++      const struct util_queue_job one = { .job = job, .job_size = job_size, .fence = fence, .execute = execute, .cleanup = cleanup };
++      if (!__atomic_load_n(&queue->num_threads, __ATOMIC_RELAXED))
++         return;
++      util_queue_fence_reset(fence);
++      one_producer_add(queue, &one);
++      return;
++   }
++
+    mtx_lock(&queue->lock);
+    if (queue->num_threads == 0) {
+       mtx_unlock(&queue->lock);
+@@ -567,7 +659,11 @@ util_queue_add_job(struct util_queue *queue,
+       } else {
+          /* Wait until there is a free slot. */
+          while (queue->num_queued == queue->max_jobs)
++         {
++            queue->space_waiters++;
+             cnd_wait(&queue->has_space_cond, &queue->lock);
++            queue->space_waiters--;
++         }
+       }
+    }
+ 
+@@ -583,8 +679,10 @@ util_queue_add_job(struct util_queue *queue,
+    queue->total_jobs_size += ptr->job_size;
+ 
+    queue->num_queued++;
+-   cnd_signal(&queue->has_queued_cond);
++   bool wake = queue->job_waiters > 0;
+    mtx_unlock(&queue->lock);
++   if (wake)
++      cnd_signal(&queue->has_queued_cond);
+ }
+ 
+ /**
+diff --git a/src/util/u_queue.h b/src/util/u_queue.h
+index 9666fd9c4b5df12b1c1814b529abb2da0e4df5df..dd1e6d7b78c9494c72c9bffba5859405285db6f6 100644
+--- a/src/util/u_queue.h
++++ b/src/util/u_queue.h
+@@ -49,6 +49,9 @@ extern "C" {
+ #define UTIL_QUEUE_INIT_USE_MINIMUM_PRIORITY      (1 << 0)
+ #define UTIL_QUEUE_INIT_RESIZE_IF_FULL            (1 << 1)
+ #define UTIL_QUEUE_INIT_SET_FULL_THREAD_AFFINITY  (1 << 2)
++/* One thread, and jobs added by one thread at a time. util_queue_drop_job cannot be used.
++ * The thread may sleep on a few jobs: call util_queue_kick before waiting for one. */
++#define UTIL_QUEUE_INIT_ONE_PRODUCER              (1 << 3)
+ 
+ #if defined(__GNUC__) && defined(HAVE_LINUX_FUTEX_H)
+ #define UTIL_QUEUE_FENCE_FUTEX
+@@ -125,6 +128,7 @@ struct util_queue_fence {
+    mtx_t mutex;
+    cnd_t cond;
+    int signalled;
++   int waiters; /* sleeping on cond, protected by mutex */
+ };
+ 
+ void util_queue_fence_init(struct util_queue_fence *fence);
+@@ -147,7 +151,7 @@ util_queue_fence_reset(struct util_queue_fence *fence)
+ static inline bool
+ util_queue_fence_is_signalled(struct util_queue_fence *fence)
+ {
+-   return fence->signalled != 0;
++   return __atomic_load_n(&fence->signalled, __ATOMIC_ACQUIRE) != 0;
+ }
+ #endif
+ 
+@@ -189,6 +193,22 @@ util_queue_fence_wait_timeout(struct util_queue_fence *fence,
+    return _util_queue_fence_wait_timeout(fence, abs_timeout);
+ }
+ 
++/* Time the GL thread waited, in ticks of the system counter: for commands, for the graphics chip, for a screen buffer. */
++struct util_queue;
++void util_queue_kick(struct util_queue *queue);
++extern uint64_t switch_gl_idle, switch_gl_fence, switch_gl_buffer;
++extern uint64_t switch_gl_memory, switch_gl_staging, switch_gl_copy, switch_gl_copied, switch_gl_textures;
++static inline uint64_t switch_gl_ticks(void)
++{
++#ifdef __SWITCH__
++   uint64_t ticks;
++   __asm__ volatile("mrs %0, cntpct_el0" : "=r"(ticks));
++   return ticks;
++#else
++   return 0;
++#endif
++}
++
+ typedef void (*util_queue_execute_func)(void *job, int thread_index);
+ 
+ struct util_queue_job {
+@@ -206,6 +226,7 @@ struct util_queue {
+    mtx_t lock;
+    cnd_t has_queued_cond;
+    cnd_t has_space_cond;
++   int job_waiters, space_waiters; /* sleeping on the two above, protected by lock */
+    thrd_t *threads;
+    unsigned flags;
+    int num_queued;
+diff --git a/src/util/u_thread.h b/src/util/u_thread.h
+index 1f2a104c3fd65e9747715294690aee6ec950df8b..124e2854733d9a337137f6c9e4d6c11fb9bc3745 100644
+--- a/src/util/u_thread.h
++++ b/src/util/u_thread.h
+@@ -64,7 +64,7 @@ static inline thrd_t u_thread_create(int (*routine)(void *), void *param)
+    int ret;
+    ret = thrd_create( &thread, routine, param );
+ #endif
+-   if (ret)
++   if (ret != thrd_success)
+       return 0;
+ 
+    return thread;

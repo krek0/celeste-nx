@@ -1,0 +1,960 @@
+diff --git a/src/audio/switch/SDL_switchaudio.c b/src/audio/switch/SDL_switchaudio.c
+index 11f4241a69027eba697d1884166d221bb254961e..d32e49ab4a8d691722c1636a3565cb8b9f8d1ab0 100644
+--- a/src/audio/switch/SDL_switchaudio.c
++++ b/src/audio/switch/SDL_switchaudio.c
+@@ -43,19 +43,17 @@ static const AudioRendererConfig arConfig =
+         .num_mix_buffers = 2,
+     };
+ 
++/* The audio renderer of libnx has one user at a time, and the music of the loading screen comes first (host/music.c). */
++extern int CelesteLoadingMusicActive(void) __attribute__((weak));
++
+ static int
+-SWITCHAUDIO_OpenDevice(_THIS, const char *devname)
++SWITCHAUDIO_Start(_THIS)
+ {
+     static const u8 sink_channels[] = {0, 1};
+     Result res;
+     u32 size;
+     int mpid;
+ 
+-    this->hidden = (struct SDL_PrivateAudioData *) SDL_calloc(1, sizeof(*this->hidden));
+-    if (this->hidden == NULL) {
+-        return SDL_OutOfMemory();
+-    }
+-
+     res = audrenInitialize(&arConfig);
+     if (R_FAILED(res)) {
+         return SDL_SetError("audrenInitialize failed (0x%x)", res);
+@@ -68,9 +66,6 @@ SWITCHAUDIO_OpenDevice(_THIS, const char *devname)
+     }
+     this->hidden->audr_driver = true;
+ 
+-    this->spec.format = AUDIO_S16SYS;
+-    SDL_CalculateAudioSpec(&this->spec);
+-
+     size = (u32) ((this->spec.size * 2) + 0xfff) & ~0xfff;
+     this->hidden->pool = memalign(0x1000, size);
+     for (int i = 0; i < 2; i++) {
+@@ -78,7 +73,6 @@ SWITCHAUDIO_OpenDevice(_THIS, const char *devname)
+         this->hidden->buffer[i].size = this->spec.size * 2;
+         this->hidden->buffer[i].start_sample_offset = i * this->spec.samples;
+         this->hidden->buffer[i].end_sample_offset = this->hidden->buffer[i].start_sample_offset + this->spec.samples;
+-        this->hidden->buffer_tmp = malloc(this->spec.size);
+     }
+ 
+     mpid = audrvMemPoolAdd(&this->hidden->driver, this->hidden->pool, size);
+@@ -106,52 +100,77 @@ SWITCHAUDIO_OpenDevice(_THIS, const char *devname)
+ 
+     audrvVoiceStart(&this->hidden->driver, 0);
+ 
++    this->hidden->started = true;
+     return 0;
+ }
+ 
+-static void
+-SWITCHAUDIO_PlayDevice(_THIS)
++static int
++SWITCHAUDIO_OpenDevice(_THIS, const char *devname)
+ {
+-    int current = -1;
+-    for (int i = 0; i < 2; i++) {
+-        if (this->hidden->buffer[i].state == AudioDriverWaveBufState_Free
+-            || this->hidden->buffer[i].state == AudioDriverWaveBufState_Done) {
+-            current = i;
+-            break;
+-        }
++    this->hidden = (struct SDL_PrivateAudioData *) SDL_calloc(1, sizeof(*this->hidden));
++    if (this->hidden == NULL) {
++        return SDL_OutOfMemory();
+     }
+ 
+-    if (current >= 0) {
+-        Uint8 *ptr = (Uint8 *) (this->hidden->pool + (current * this->spec.size));
+-        memcpy(ptr, this->hidden->buffer_tmp, this->spec.size);
+-        armDCacheFlush(ptr, this->spec.size);
+-        audrvVoiceAddWaveBuf(&this->hidden->driver, 0, &this->hidden->buffer[current]);
++    this->spec.format = AUDIO_S16SYS;
++    SDL_CalculateAudioSpec(&this->spec);
++    this->hidden->buffer_tmp = malloc(this->spec.size);
++    if (this->hidden->buffer_tmp == NULL) {
++        return SDL_OutOfMemory();
+     }
+-    else if (!audrvVoiceIsPlaying(&this->hidden->driver, 0)) {
+-        audrvVoiceStart(&this->hidden->driver, 0);
++
++    if (CelesteLoadingMusicActive && CelesteLoadingMusicActive()) {
++        return 0;
+     }
++    return SWITCHAUDIO_Start(this);
++}
+ 
+-    audrvUpdate(&this->hidden->driver);
++static void
++SWITCHAUDIO_PlayDevice(_THIS)
++{
++    int current = -1;
++    Uint8 *ptr;
++    Uint64 limit;
+ 
+-    if (current >= 0) {
+-        while (this->hidden->buffer[current].state != AudioDriverWaveBufState_Playing) {
+-            audrvUpdate(&this->hidden->driver);
+-            audrenWaitFrame();
+-        }
++    /* Until the output is free, sounds go on in silence, at their usual speed. */
++    if (!this->hidden->started && !this->hidden->refused && !(CelesteLoadingMusicActive && CelesteLoadingMusicActive())) {
++        this->hidden->refused = SWITCHAUDIO_Start(this) < 0;
+     }
+-    else {
+-        current = -1;
+-        for (int i = 0; i < 2; i++) {
+-            if (this->hidden->buffer[i].state == AudioDriverWaveBufState_Playing) {
++    if (!this->hidden->started) {
++        SDL_Delay(this->spec.samples * 1000 / this->spec.freq);
++        return;
++    }
++
++    /* One piece plays while the other one is filled. Two pieces last a few hundredths of a second: an output that
++       keeps them longer is stuck, and waiting for it would also keep the game from closing. */
++    limit = SDL_GetTicks64() + 200 + this->spec.samples * 4000 / this->spec.freq;
++    for (;;) {
++        audrvUpdate(&this->hidden->driver);
++        for (int i = 0; i < 2 && current < 0; i++) {
++            if (this->hidden->buffer[i].state == AudioDriverWaveBufState_Free
++                || this->hidden->buffer[i].state == AudioDriverWaveBufState_Done) {
+                 current = i;
+-                break;
+             }
+         }
+-        while (this->hidden->buffer[current].state == AudioDriverWaveBufState_Playing) {
+-            audrvUpdate(&this->hidden->driver);
+-            audrenWaitFrame();
++        if (current >= 0) {
++            break;
++        }
++        if (SDL_AtomicGet(&this->shutdown) || SDL_GetTicks64() > limit) {
++            this->hidden->lost++;
++            return;
+         }
++        SDL_Delay(2);
+     }
++
++    ptr = (Uint8 *) this->hidden->pool + (current * this->spec.size);
++    memcpy(ptr, this->hidden->buffer_tmp, this->spec.size);
++    armDCacheFlush(ptr, this->spec.size);
++    audrvVoiceAddWaveBuf(&this->hidden->driver, 0, &this->hidden->buffer[current]);
++    if (!audrvVoiceIsPlaying(&this->hidden->driver, 0)) {
++        audrvVoiceStart(&this->hidden->driver, 0);
++    }
++    audrvUpdate(&this->hidden->driver);
++    this->hidden->played++;
+ }
+ 
+ static void
+@@ -168,6 +187,7 @@ static Uint8
+ static void
+ SWITCHAUDIO_CloseDevice(_THIS)
+ {
++    printf("HOST sound of SDL: %u pieces of %u played, %u lost\n", this->hidden->played, (unsigned) this->spec.samples, this->hidden->lost);
+     if (this->hidden->audr_driver) {
+         audrvClose(&this->hidden->driver);
+     }
+@@ -180,6 +200,10 @@ SWITCHAUDIO_CloseDevice(_THIS)
+         free(this->hidden->buffer_tmp);
+     }
+ 
++    if (this->hidden->pool) {
++        free(this->hidden->pool);
++    }
++
+     SDL_free(this->hidden);
+ }
+ 
+diff --git a/src/audio/switch/SDL_switchaudio.h b/src/audio/switch/SDL_switchaudio.h
+index f5e0340fb4ada66e2282505df3015c5318342524..0e88345920e3cd7697e6c1e9d5afc2cf02b776b8 100644
+--- a/src/audio/switch/SDL_switchaudio.h
++++ b/src/audio/switch/SDL_switchaudio.h
+@@ -36,6 +36,9 @@ struct SDL_PrivateAudioData
+     void *pool;
+     bool audr_device;
+     bool audr_driver;
++    bool started;
++    bool refused;
++    unsigned played, lost;
+ };
+ 
+ #endif /* SDL_switchaudio_h_ */
+diff --git a/src/joystick/switch/SDL_sysjoystick.c b/src/joystick/switch/SDL_sysjoystick.c
+index 043363b2b0706b5368352c600aa24b9205ca0d30..a24931d2d803e329b9ae6271cda2ee71622f40a1 100644
+--- a/src/joystick/switch/SDL_sysjoystick.c
++++ b/src/joystick/switch/SDL_sysjoystick.c
+@@ -35,8 +35,11 @@
+ typedef struct SWITCHJoystickState {
+     PadState pad;
+     HidAnalogStickState sticks_old[2];
+-    HidVibrationDeviceHandle vibrationDeviceHandles;
+-    HidVibrationValue vibrationValues;
++    HidVibrationDeviceHandle vibrationHandles[2];
++    s32 vibrationCount; // 0 until handles match vibrationId/vibrationStyle
++    HidNpadIdType vibrationId;
++    HidNpadStyleTag vibrationStyle;
++    float vibrationLow, vibrationHigh; // what the program asked for last
+     HidNpadButton *pad_mapping;
+     u32 pad_type;
+     u32 pad_type_prev;
+@@ -46,6 +49,16 @@ typedef struct SWITCHJoystickState {
+ 
+ static SWITCHJoystickState state[JOYSTICK_COUNT];
+ 
++// A program ends a vibration itself, some pictures after it started it. When it stands still (a long load, an
++// applet) nobody would: a thread silences the vibration until the next update of the controllers.
++#define RUMBLE_PATIENCE 250000000ull // ns
++
++static Mutex rumbleLock;
++static CondVar rumbleChanged;
++static Thread rumbleThread;
++static bool rumbleWatched, rumbleQuit, rumblePaused;
++static u64 lastUpdate; // system ticks
++
+ static const HidNpadButton pad_mapping_default[] = {
+         HidNpadButton_A, HidNpadButton_B, HidNpadButton_X, HidNpadButton_Y,
+         HidNpadButton_StickL, HidNpadButton_StickR,
+@@ -110,9 +123,6 @@ static void SWITCH_UpdateControllerSupport(bool handheld) {
+             } else {
+                 state[i].pad_mapping = (HidNpadButton *) &pad_mapping_default;
+             }
+-            // update vibration stuff ?
+-            hidInitializeVibrationDevices(&state[i].vibrationDeviceHandles, 1,
+-                                          HidNpadIdType_No1 + i, state[i].pad_style);
+             // reset sdl joysticks states
+             SDL_PrivateJoystickAxis(joy, 0, 0);
+             SDL_PrivateJoystickAxis(joy, 1, 0);
+@@ -169,8 +179,6 @@ static int SWITCH_JoystickInit(void) {
+         else {
+             state[i].pad_mapping = (HidNpadButton*)&pad_mapping_default;
+         }
+-        hidInitializeVibrationDevices(&state[i].vibrationDeviceHandles, 1,
+-                                      HidNpadIdType_No1 + i, state[i].pad_style);
+     }
+ 
+     return JOYSTICK_COUNT;
+@@ -225,18 +233,130 @@ static int SWITCH_JoystickOpen(SDL_Joystick *joystick, int device_index) {
+     return 0;
+ }
+ 
+-static int SWITCH_JoystickRumble(SDL_Joystick *joystick, Uint16 low_frequency_rumble, Uint16 high_frequency_rumble) {
+-    int id = joystick->instance_id;
++// Values measured in the retail Switch version of Celeste (handheld mode): the
++// left actuator plays the left motor at 130 Hz and the right one the right
++// motor at 240 Hz, both on the low band. The high band stays silent.
++static void SWITCH_PlayRumble(SWITCHJoystickState *s, float low, float high) {
++    HidVibrationValue values[2];
++    for (int i = 0; i < 2; i++) {
++        SDL_bool right = i == 1 || s->vibrationStyle == HidNpadStyleTag_NpadJoyRight;
++        values[i].amp_low = right ? high : low;
++        values[i].freq_low = right ? 240.0f : 130.0f;
++        values[i].amp_high = 0.0f;
++        values[i].freq_high = right ? 280.0f : 180.0f;
++    }
++    if (s->vibrationCount > 0) {
++        hidSendVibrationValues(s->vibrationHandles, values, s->vibrationCount);
++    }
++}
+ 
+-    state[id].vibrationValues.amp_low =
+-    state[id].vibrationValues.amp_high = low_frequency_rumble == 0 ? 0.0f : 320.0f;
+-    state[id].vibrationValues.freq_low =
+-            low_frequency_rumble == 0 ? 160.0f : (float) low_frequency_rumble / 204;
+-    state[id].vibrationValues.freq_high =
+-            high_frequency_rumble == 0 ? 320.0f : (float) high_frequency_rumble / 204;
++static void SWITCH_WatchRumble(void *unused) {
++    mutexLock(&rumbleLock);
++    while (!rumbleQuit) {
++        bool on = false;
++        for (int i = 0; i < JOYSTICK_COUNT; i++) {
++            on |= state[i].vibrationLow > 0.0f || state[i].vibrationHigh > 0.0f;
++        }
++        if (!on || rumblePaused) {
++            condvarWait(&rumbleChanged, &rumbleLock);
++            continue;
++        }
++        u64 still = armTicksToNs(armGetSystemTick() - __atomic_load_n(&lastUpdate, __ATOMIC_RELAXED));
++        if (still < RUMBLE_PATIENCE) {
++            condvarWaitTimeout(&rumbleChanged, &rumbleLock, RUMBLE_PATIENCE - still);
++            continue;
++        }
++        __atomic_store_n(&rumblePaused, true, __ATOMIC_RELAXED);
++        for (int i = 0; i < JOYSTICK_COUNT; i++) {
++            SWITCH_PlayRumble(&state[i], 0.0f, 0.0f);
++        }
++    }
++    mutexUnlock(&rumbleLock);
++}
+ 
+-    hidSendVibrationValues(&state[id].vibrationDeviceHandles, &state[id].vibrationValues, 1);
++static void SWITCH_ProgramAlive(void) {
++    __atomic_store_n(&lastUpdate, armGetSystemTick(), __ATOMIC_RELAXED);
++    if (!__atomic_load_n(&rumblePaused, __ATOMIC_RELAXED)) {
++        return;
++    }
++    mutexLock(&rumbleLock);
++    __atomic_store_n(&rumblePaused, false, __ATOMIC_RELAXED);
++    for (int i = 0; i < JOYSTICK_COUNT; i++) {
++        if (state[i].vibrationLow > 0.0f || state[i].vibrationHigh > 0.0f) {
++            SWITCH_PlayRumble(&state[i], state[i].vibrationLow, state[i].vibrationHigh);
++        }
++    }
++    condvarWakeOne(&rumbleChanged);
++    mutexUnlock(&rumbleLock);
++}
+ 
++static void SWITCH_SendRumble(SWITCHJoystickState *s, float low, float high) {
++    mutexLock(&rumbleLock);
++    s->vibrationLow = low;
++    s->vibrationHigh = high;
++    if (!rumblePaused) {
++        SWITCH_PlayRumble(s, low, high);
++    }
++    if (!rumbleWatched && (low > 0.0f || high > 0.0f)) {
++        // Above the program, which may be busy on the same core. It wakes four times a second, only during a vibration.
++        rumbleQuit = false;
++        if (R_SUCCEEDED(threadCreate(&rumbleThread, SWITCH_WatchRumble, NULL, NULL, 0x4000, 0x2b, -2))) {
++            if (R_SUCCEEDED(threadStart(&rumbleThread))) {
++                rumbleWatched = true;
++            } else {
++                threadClose(&rumbleThread);
++            }
++        }
++    }
++    condvarWakeOne(&rumbleChanged);
++    mutexUnlock(&rumbleLock);
++}
++
++static int SWITCH_JoystickRumble(SDL_Joystick *joystick, Uint16 low_frequency_rumble, Uint16 high_frequency_rumble) {
++    static const HidNpadStyleTag styles[] = {
++            HidNpadStyleTag_NpadFullKey, HidNpadStyleTag_NpadJoyDual,
++            HidNpadStyleTag_NpadJoyLeft, HidNpadStyleTag_NpadJoyRight
++    };
++    int index = joystick->instance_id;
++    SWITCHJoystickState *s;
++    HidNpadIdType id;
++    u32 style = 0;
++
++    if (index < 0 || index >= JOYSTICK_COUNT) {
++        return SDL_SetError("Invalid Switch controller");
++    }
++    s = &state[index];
++    id = (HidNpadIdType) (HidNpadIdType_No1 + index);
++
++    if (index == 0 && padIsHandheld(&s->pad)) {
++        id = HidNpadIdType_Handheld;
++        style = HidNpadStyleTag_NpadHandheld;
++    } else {
++        // A style set can hold several bits, the vibration API wants exactly one.
++        u32 set = hidGetNpadStyleSet(id);
++        for (int i = 0; i < 4 && !style; i++) {
++            style = set & styles[i];
++        }
++    }
++
++    if (s->vibrationCount && (s->vibrationId != id || s->vibrationStyle != style)) {
++        SWITCH_SendRumble(s, 0.0f, 0.0f); // never leave the previous device running
++        s->vibrationCount = 0;
++    }
++    if (!style) {
++        return SDL_SetError("No rumble device connected");
++    }
++    if (!s->vibrationCount) {
++        s32 count = (style & (HidNpadStyleTag_NpadJoyLeft | HidNpadStyleTag_NpadJoyRight)) ? 1 : 2;
++        if (R_FAILED(hidInitializeVibrationDevices(s->vibrationHandles, count, id, (HidNpadStyleTag) style))) {
++            return SDL_SetError("Could not initialize vibration devices");
++        }
++        s->vibrationCount = count;
++        s->vibrationId = id;
++        s->vibrationStyle = (HidNpadStyleTag) style;
++    }
++
++    SWITCH_SendRumble(s, low_frequency_rumble / 65535.0f, high_frequency_rumble / 65535.0f);
+     return 0;
+ }
+ 
+@@ -267,6 +387,7 @@ static int SWITCH_JoystickSetSensorsEnabled(SDL_Joystick *joystick, SDL_bool ena
+ static void SWITCH_JoystickUpdate(SDL_Joystick *joystick) {
+     u64 diff;
+     int index = (int) SDL_JoystickInstanceID(joystick);
++    SWITCH_ProgramAlive();
+     if (index >= JOYSTICK_COUNT || SDL_IsTextInputActive()) {
+         return;
+     }
+@@ -331,6 +452,20 @@ static void SWITCH_JoystickClose(SDL_Joystick *joystick) {
+ 
+ /* Function to perform any system-specific joystick related cleanup */
+ static void SWITCH_JoystickQuit(void) {
++    for (int i = 0; i < JOYSTICK_COUNT; i++) {
++        if (state[i].vibrationCount) {
++            SWITCH_SendRumble(&state[i], 0.0f, 0.0f);
++        }
++    }
++    if (rumbleWatched) {
++        mutexLock(&rumbleLock);
++        rumbleQuit = true;
++        condvarWakeOne(&rumbleChanged);
++        mutexUnlock(&rumbleLock);
++        threadWaitForExit(&rumbleThread);
++        threadClose(&rumbleThread);
++        rumbleWatched = false;
++    }
+ }
+ 
+ static SDL_bool SWITCH_JoystickGetGamepadMapping(int device_index, SDL_GamepadMapping *out) {
+diff --git a/src/video/switch/SDL_switchopengles.c b/src/video/switch/SDL_switchopengles.c
+index efed92328661d4618b3b826efac259197ae02bca..94d80c1a7990f1dd9adb808998c8742eec35f5ee 100644
+--- a/src/video/switch/SDL_switchopengles.c
++++ b/src/video/switch/SDL_switchopengles.c
+@@ -44,9 +44,33 @@ SWITCH_GLES_LoadLibrary(_THIS, const char *path)
+     return SDL_EGL_LoadLibrary(_this, path, EGL_DEFAULT_DISPLAY, 0);
+ }
+ 
+-SDL_EGL_CreateContext_impl(SWITCH)
+-SDL_EGL_MakeCurrent_impl(SWITCH)
+-SDL_EGL_SwapWindow_impl(SWITCH)
++SDL_GLContext
++SWITCH_GLES_CreateContext(_THIS, SDL_Window *window)
++{
++    if (SWITCH_EnsureSurface(_this, window) < 0) {
++        return NULL;
++    }
++    return SDL_EGL_CreateContext(_this, ((SDL_WindowData *) window->driverdata)->egl_surface);
++}
++
++int
++SWITCH_GLES_MakeCurrent(_THIS, SDL_Window *window, SDL_GLContext context)
++{
++    if (context != NULL && SWITCH_EnsureSurface(_this, window) < 0) {
++        return -1;
++    }
++    return SDL_EGL_MakeCurrent(_this, window ? ((SDL_WindowData *) window->driverdata)->egl_surface : EGL_NO_SURFACE, context);
++}
++
++int
++SWITCH_GLES_SwapWindow(_THIS, SDL_Window *window)
++{
++    int result = SDL_EGL_SwapBuffers(_this, ((SDL_WindowData *) window->driverdata)->egl_surface);
++    /* The first frame replaces the console's logo screen. libnx ignores later
++       calls, and applications which already sent this notification. */
++    appletNotifyRunning(NULL);
++    return result;
++}
+ 
+ #endif /* SDL_VIDEO_DRIVER_SWITCH */
+ 
+diff --git a/src/video/switch/SDL_switchswkb.c b/src/video/switch/SDL_switchswkb.c
+index 1a7a4b546c0ac9ed2ca504451aa099633817cc32..1157b95e1030e8a230581d7fd76bf736d447dcc2 100644
+--- a/src/video/switch/SDL_switchswkb.c
++++ b/src/video/switch/SDL_switchswkb.c
+@@ -9,35 +9,114 @@
+ #include <switch.h>
+ #include "SDL_switchswkb.h"
+ 
+-static SwkbdInline kbd;
+-static SwkbdAppearArg kbdAppearArg;
+-static bool kbdInited = SDL_FALSE;
+-static bool kbdShown = SDL_FALSE;
++#include "SDL_timer.h"
++#include "../../events/SDL_keyboard_c.h"
++
++/* The keyboard of the console itself, over the game, as in the games made for it. The game waits behind it while its music goes on.
++ *
++ * What was typed arrives as from a keyboard, then the Return key, because that is how a program for a computer knows that somebody is done.
++ * Closed without an answer it is the Escape key. A field that is still open after that: pressing the left stick brings the keyboard back,
++ * and B is also the Escape key. CelesteNX/KeyboardHint.cs says so on the screen, and asks SWITCH_KeyboardClosed when.
++ */
++#define KEY_AFTER 50 /* Milliseconds: what was typed is handled first */
++#define KEY_TIME 80  /* A program that looks at the keys once for each picture has to see it */
++
++static SDL_bool wanted = SDL_FALSE;
++static SDL_Scancode key = SDL_SCANCODE_UNKNOWN;
++static SDL_bool keyDown = SDL_FALSE;
++static Uint32 keyTicks, closedTicks;
++static PadState pad;
++
++static void
++SWITCH_PressLater(SDL_Scancode code)
++{
++    if (key == SDL_SCANCODE_UNKNOWN) {
++        key = code;
++        keyTicks = SDL_GetTicks();
++    }
++}
++
++static void
++SWITCH_ShowSwkb(void)
++{
++    static char text[2048];
++    char part[SDL_TEXTINPUTEVENT_TEXT_SIZE];
++    SwkbdConfig config;
++    Result rc = swkbdCreate(&config, 0);
++    int i, tries;
++
++    if (R_SUCCEEDED(rc)) {
++        swkbdConfigMakePresetDefault(&config);
++        swkbdConfigSetType(&config, SwkbdType_Normal);
++        swkbdConfigSetStringLenMax(&config, 500);
++        swkbdConfigSetReturnButtonFlag(&config, 0);
++        text[0] = 0;
++        rc = swkbdShow(&config, text, sizeof(text));
++        swkbdClose(&config);
++        /* The button that closed it is not for the game. */
++        for (tries = 0; tries < 100; tries++) {
++            padUpdate(&pad);
++            if (!padGetButtons(&pad)) {
++                break;
++            }
++            SDL_Delay(10);
++        }
++    }
++    closedTicks = SDL_GetTicks();
++    if (R_FAILED(rc)) {
++        SWITCH_PressLater(SDL_SCANCODE_ESCAPE); /* Closed without an answer */
++        return;
++    }
++    for (i = 0; text[i];) {
++        int n = 0;
++        do {
++            part[n++] = text[i++];
++        } while (text[i] && (n < (int) sizeof(part) - 4 || (text[i] & 0xC0) == 0x80));
++        part[n] = 0;
++        SDL_SendKeyboardText(part);
++    }
++    SWITCH_PressLater(SDL_SCANCODE_RETURN);
++}
+ 
+ void
+ SWITCH_InitSwkb()
+ {
++    padInitializeAny(&pad);
+ }
+ 
+ void
+ SWITCH_PollSwkb(void)
+ {
+-    if(kbdInited) {
+-        if(kbdShown) {
+-            swkbdInlineUpdate(&kbd, NULL);
+-        } else if(SDL_IsTextInputActive()) {
+-            SDL_StopTextInput();
++    if (key != SDL_SCANCODE_UNKNOWN) {
++        const Uint32 since = SDL_GetTicks() - keyTicks;
++        if (!keyDown && since >= KEY_AFTER) {
++            keyDown = SDL_TRUE;
++            SDL_SendKeyboardKey(SDL_PRESSED, key);
++        } else if (keyDown && since >= KEY_AFTER + KEY_TIME) {
++            keyDown = SDL_FALSE;
++            SDL_SendKeyboardKey(SDL_RELEASED, key);
++            key = SDL_SCANCODE_UNKNOWN;
++        }
++    }
++    if (!SDL_IsTextInputActive()) {
++        return;
++    }
++    if (!wanted) {
++        const u64 buttons = (padUpdate(&pad), padGetButtonsDown(&pad));
++        if (buttons & HidNpadButton_StickL) {
++            wanted = SDL_TRUE;
++        } else if (buttons & HidNpadButton_B) {
++            SWITCH_PressLater(SDL_SCANCODE_ESCAPE);
+         }
++    } else if (key == SDL_SCANCODE_UNKNOWN) {
++        wanted = SDL_FALSE;
++        SWITCH_ShowSwkb();
+     }
+ }
+ 
+ void
+ SWITCH_QuitSwkb()
+ {
+-    if(kbdInited) {
+-        swkbdInlineClose(&kbd);
+-        kbdInited = false;
+-    }
+ }
+ 
+ SDL_bool
+@@ -49,63 +128,29 @@ SWITCH_HasScreenKeyboardSupport(_THIS)
+ SDL_bool
+ SWITCH_IsScreenKeyboardShown(_THIS, SDL_Window *window)
+ {
+-    return kbdShown;
+-}
+-
+-static void
+-SWITCH_EnterCb(const char *str, SwkbdDecidedEnterArg* arg)
+-{
+-    if(arg->stringLen > 0) {
+-        SDL_SendKeyboardText(str);
+-    }
+-
+-    kbdShown = false;
++    return SDL_FALSE;
+ }
+ 
+-static void
+-SWITCH_CancelCb(void)
++/* Milliseconds since it was closed, for a field that is still open. -1: there is none. */
++int
++SWITCH_KeyboardClosed(void)
+ {
+-    SDL_StopTextInput();
++    return SDL_IsTextInputActive() && !wanted ? (int) (SDL_GetTicks() - closedTicks) : -1;
+ }
+ 
++/* Not with StartTextInput, which also comes each time the game has the focus again: after this keyboard closed, for example. */
+ void
+-SWITCH_StartTextInput(_THIS)
++SWITCH_ShowScreenKeyboard(_THIS, SDL_Window *window)
+ {
+-    Result rc;
+-
+-    if(!kbdInited) {
+-        rc = swkbdInlineCreate(&kbd);
+-        if (R_SUCCEEDED(rc)) {
+-            rc = swkbdInlineLaunchForLibraryApplet(&kbd, SwkbdInlineMode_AppletDisplay, 0);
+-            if(R_SUCCEEDED(rc)) {
+-                swkbdInlineSetDecidedEnterCallback(&kbd, SWITCH_EnterCb);
+-                swkbdInlineSetDecidedCancelCallback(&kbd, SWITCH_CancelCb);
+-                swkbdInlineMakeAppearArg(&kbdAppearArg, SwkbdType_Normal);
+-                swkbdInlineAppearArgSetOkButtonText(&kbdAppearArg, "Submit");
+-                kbdAppearArg.dicFlag = 1;
+-                kbdAppearArg.returnButtonFlag = 1;
+-                kbdInited = true;
+-            }
+-        }
+-    }
+-
+-    if(kbdInited) {
+-        swkbdInlineSetInputText(&kbd, "");
+-        swkbdInlineSetCursorPos(&kbd, 0);
+-        swkbdInlineUpdate(&kbd, NULL);
+-        swkbdInlineAppear(&kbd, &kbdAppearArg);
+-        kbdShown = true;
+-    }
++    /* With the next events: a field that is opened and closed at once does not need it. */
++    wanted = SDL_TRUE;
++    padUpdate(&pad);
+ }
+ 
+ void
+-SWITCH_StopTextInput(_THIS)
++SWITCH_HideScreenKeyboard(_THIS, SDL_Window *window)
+ {
+-    if(kbdInited) {
+-        swkbdInlineDisappear(&kbd);
+-    }
+-
+-    kbdShown = false;
++    wanted = SDL_FALSE;
+ }
+ 
+ #endif
+diff --git a/src/video/switch/SDL_switchswkb.h b/src/video/switch/SDL_switchswkb.h
+index 988728c082e4e43a961ed78b1166f4ae448bf687..272a46d1f4e7fc6c2ea051b96ce6705c67de395f 100644
+--- a/src/video/switch/SDL_switchswkb.h
++++ b/src/video/switch/SDL_switchswkb.h
+@@ -14,7 +14,7 @@ extern void SWITCH_QuitSwkb();
+ extern SDL_bool SWITCH_HasScreenKeyboardSupport(_THIS);
+ extern SDL_bool SWITCH_IsScreenKeyboardShown(_THIS, SDL_Window * window);
+ 
+-extern void SWITCH_StartTextInput(_THIS);
+-extern void SWITCH_StopTextInput(_THIS);
++extern void SWITCH_ShowScreenKeyboard(_THIS, SDL_Window * window);
++extern void SWITCH_HideScreenKeyboard(_THIS, SDL_Window * window);
+ 
+ #endif //SDL2_SDL_SWITCHSWKB_H
+diff --git a/src/video/switch/SDL_switchtouch.c b/src/video/switch/SDL_switchtouch.c
+index ab1e2c77e67ce3ff6c362bbcd883a1d00efa1c61..c3cc129e93c9f82542073718a9a0214ff4478de1 100644
+--- a/src/video/switch/SDL_switchtouch.c
++++ b/src/video/switch/SDL_switchtouch.c
+@@ -36,7 +36,8 @@ void SWITCH_InitTouch(void)
+ {
+     hidInitializeTouchScreen();
+     SDL_AddTouch((SDL_TouchID) 0, SDL_TOUCH_DEVICE_DIRECT, "Switch");
+-    SDL_SetHintWithPriority(SDL_HINT_TOUCH_MOUSE_EVENTS, "0", SDL_HINT_DEFAULT);
++    /* A finger is also the mouse, for what was made for a computer. */
++    SDL_SetHintWithPriority(SDL_HINT_TOUCH_MOUSE_EVENTS, "1", SDL_HINT_DEFAULT);
+     SDL_memset(&touchState, 0, sizeof(HidTouchScreenState));
+     SDL_memset(&touchStateOld, 0, sizeof(HidTouchScreenState));
+ }
+@@ -96,7 +97,7 @@ void SWITCH_PollTouch(void)
+                     /* Finger moved */
+                     if (touchState.touches[j].x != touchStateOld.touches[i].x || touchState.touches[j].y != touchStateOld.touches[i].y) {
+                         SDL_SendTouchMotion(id,
+-                                            (SDL_FingerID)i, window,
++                                            (SDL_FingerID)touchState.touches[j].finger_id, window,
+                                             (float)touchState.touches[j].x / rel_w,
+                                             (float)touchState.touches[j].y / rel_h, 1);
+                     }
+diff --git a/src/video/switch/SDL_switchvideo.c b/src/video/switch/SDL_switchvideo.c
+index 973d1121722224866601f94eb27fa2497ecc0ec6..fd4946c64bc12c4a57260a11e7359a4da230605a 100644
+--- a/src/video/switch/SDL_switchvideo.c
++++ b/src/video/switch/SDL_switchvideo.c
+@@ -39,6 +39,61 @@
+ /* Currently only one window */
+ static SDL_Window *switch_window = NULL;
+ static AppletOperationMode operationMode;
++static void SWITCH_SetWindowResizable(_THIS, SDL_Window *window, SDL_bool resizable);
++
++/* Optional native startup picture of the host application. While it owns the
++   display, the EGL surface is only created with the first GL context. */
++extern int CelesteLoadingActive(void) __attribute__((weak));
++extern void CelesteLoadingStop(void) __attribute__((weak));
++static int pending_w, pending_h;
++
++/* The screen of the console is 1280x720, a television 1920x1080: a picture of the
++   size of a television is shrunk by the system, for 2.25 times the work. */
++extern int CelesteSmallScreen(void) __attribute__((weak));
++
++static AppletOperationMode
++SWITCH_OperationMode(void)
++{
++    if (CelesteSmallScreen) {
++        return CelesteSmallScreen() ? AppletOperationMode_Handheld : AppletOperationMode_Console;
++    }
++    return appletGetOperationMode();
++}
++
++static void
++SWITCH_ScreenMode(AppletOperationMode om, SDL_DisplayMode *mode)
++{
++    SDL_zerop(mode);
++    mode->w = om == AppletOperationMode_Handheld ? 1280 : 1920;
++    mode->h = om == AppletOperationMode_Handheld ? 720 : 1080;
++    mode->refresh_rate = 60;
++    mode->format = SDL_PIXELFORMAT_RGBA8888;
++}
++
++int
++SWITCH_EnsureSurface(_THIS, SDL_Window *window)
++{
++    SDL_WindowData *data = window ? (SDL_WindowData *) window->driverdata : NULL;
++    NWindow *nWindow = nwindowGetDefault();
++    Result rc;
++
++    if (data == NULL || data->egl_surface != EGL_NO_SURFACE || pending_w == 0) {
++        return 0;
++    }
++    if (CelesteLoadingStop) {
++        CelesteLoadingStop();
++    }
++    rc = nwindowSetDimensions(nWindow, pending_w, pending_h);
++    pending_w = 0;
++    if (R_FAILED(rc)) {
++        return SDL_SetError("Could not set NWindow dimensions: 0x%x", rc);
++    }
++    data->egl_surface = SDL_EGL_CreateSurface(_this, nWindow);
++    if (data->egl_surface == EGL_NO_SURFACE) {
++        return SDL_SetError("Could not create GLES window surface");
++    }
++    return 0;
++}
+ 
+ static void
+ SWITCH_Destroy(SDL_VideoDevice *device)
+@@ -74,6 +129,7 @@ SWITCH_CreateDevice()
+     device->VideoQuit = SWITCH_VideoQuit;
+     device->GetDisplayModes = SWITCH_GetDisplayModes;
+     device->SetDisplayMode = SWITCH_SetDisplayMode;
++    device->SetWindowResizable = SWITCH_SetWindowResizable;
+     device->CreateSDLWindow = SWITCH_CreateWindow;
+     device->CreateSDLWindowFrom = SWITCH_CreateWindowFrom;
+     device->SetWindowTitle = SWITCH_SetWindowTitle;
+@@ -101,8 +157,8 @@ SWITCH_CreateDevice()
+     device->GL_DeleteContext = SWITCH_GLES_DeleteContext;
+     device->GL_DefaultProfileConfig = SWITCH_GLES_DefaultProfileConfig;
+ 
+-    device->StartTextInput = SWITCH_StartTextInput;
+-    device->StopTextInput = SWITCH_StopTextInput;
++    device->ShowScreenKeyboard = SWITCH_ShowScreenKeyboard;
++    device->HideScreenKeyboard = SWITCH_HideScreenKeyboard;
+     device->HasScreenKeyboardSupport = SWITCH_HasScreenKeyboardSupport;
+     device->IsScreenKeyboardShown = SWITCH_IsScreenKeyboardShown;
+ 
+@@ -126,12 +182,8 @@ SWITCH_VideoInit(_THIS)
+     SDL_VideoDisplay display;
+     SDL_DisplayMode current_mode;
+ 
+-    SDL_zero(current_mode);
+-    current_mode.w = 1920;
+-    current_mode.h = 1080;
+-    current_mode.refresh_rate = 60;
+-    current_mode.format = SDL_PIXELFORMAT_RGBA8888;
+-    current_mode.driverdata = NULL;
++    operationMode = SWITCH_OperationMode();
++    SWITCH_ScreenMode(operationMode, &current_mode);
+ 
+     SDL_zero(display);
+     display.desktop_mode = current_mode;
+@@ -180,15 +232,9 @@ SWITCH_GetDisplayModes(_THIS, SDL_VideoDisplay *display)
+ {
+     SDL_DisplayMode mode;
+ 
+-    // 1920x1080 RGBA8888, default mode
+-    SDL_AddDisplayMode(display, &display->current_mode);
+-
+-    // 1280x720 RGBA8888
+-    SDL_zero(mode);
+-    mode.w = 1280;
+-    mode.h = 720;
+-    mode.refresh_rate = 60;
+-    mode.format = SDL_PIXELFORMAT_RGBA8888;
++    SWITCH_ScreenMode(AppletOperationMode_Console, &mode);
++    SDL_AddDisplayMode(display, &mode);
++    SWITCH_ScreenMode(AppletOperationMode_Handheld, &mode);
+     SDL_AddDisplayMode(display, &mode);
+ }
+ 
+@@ -206,6 +252,9 @@ SWITCH_SetDisplayMode(_THIS, SDL_VideoDisplay *display, SDL_DisplayMode *mode)
+         nwindowSetDimensions(nWindow, mode->w, mode->h);
+         data->egl_surface = SDL_EGL_CreateSurface(_this, nWindow);
+         SDL_EGL_MakeCurrent(_this, data->egl_surface, ctx);
++    } else if (data != NULL && pending_w != 0) {
++        pending_w = mode->w;
++        pending_h = mode->h;
+     }
+ 
+     return 0;
+@@ -233,23 +282,26 @@ SWITCH_CreateWindow(_THIS, SDL_Window *window)
+ 
+     nWindow = nwindowGetDefault();
+ 
+-    rc = nwindowSetDimensions(nWindow, window->w, window->h);
+-    if (R_FAILED(rc)) {
+-        return SDL_SetError("Could not set NWindow dimensions: 0x%x", rc);
+-    }
++    if (CelesteLoadingActive && CelesteLoadingActive()) {
++        window_data->egl_surface = EGL_NO_SURFACE;
++        pending_w = window->w;
++        pending_h = window->h;
++    } else {
++        rc = nwindowSetDimensions(nWindow, window->w, window->h);
++        if (R_FAILED(rc)) {
++            return SDL_SetError("Could not set NWindow dimensions: 0x%x", rc);
++        }
+ 
+-    window_data->egl_surface = SDL_EGL_CreateSurface(_this, nWindow);
+-    if (window_data->egl_surface == EGL_NO_SURFACE) {
+-        return SDL_SetError("Could not create GLES window surface");
++        window_data->egl_surface = SDL_EGL_CreateSurface(_this, nWindow);
++        if (window_data->egl_surface == EGL_NO_SURFACE) {
++            return SDL_SetError("Could not create GLES window surface");
++        }
+     }
+ 
+     /* Setup driver data for this window */
+     window->driverdata = window_data;
+     switch_window = window;
+ 
+-    /* starting operation mode */
+-    operationMode = appletGetOperationMode();
+-
+     /* One window, it always has focus */
+     SDL_SetMouseFocus(window);
+     SDL_SetKeyboardFocus(window);
+@@ -310,6 +362,9 @@ SWITCH_SetWindowSize(_THIS, SDL_Window *window)
+             nwindowSetDimensions(nWindow, window->w, window->h);
+             data->egl_surface = SDL_EGL_CreateSurface(_this, nWindow);
+             SDL_EGL_MakeCurrent(_this, data->egl_surface, ctx);
++        } else if (data != NULL && pending_w != 0) {
++            pending_w = window->w;
++            pending_h = window->h;
+         }
+     }
+ }
+@@ -342,6 +397,39 @@ SWITCH_SetWindowGrab(_THIS, SDL_Window *window, SDL_bool grabbed)
+ {
+ }
+ 
++/* Nothing to do, but without this function SDL never marks the window as resizable,
++   and the game ignores its new size. */
++static void
++SWITCH_SetWindowResizable(_THIS, SDL_Window *window, SDL_bool resizable)
++{
++}
++
++/* Docked or undocked during the game. A full screen window takes the size of its
++   new screen, as if somebody had resized it, and the game follows. */
++static void
++SWITCH_FollowScreen(_THIS, AppletOperationMode om)
++{
++    SDL_VideoDisplay *display = SDL_GetDisplayForWindow(switch_window);
++    SDL_DisplayMode mode;
++
++    operationMode = om;
++    SWITCH_ScreenMode(om, &mode);
++    if (display != NULL) {
++        display->desktop_mode = mode;
++        display->current_mode = mode;
++    }
++    if (switch_window->flags & SDL_WINDOW_FULLSCREEN) {
++        void (*finish)(void) = SDL_GL_GetCurrentContext() ? (void (*)(void)) SDL_GL_GetProcAddress("glFinish") : NULL;
++        if (finish != NULL) {
++            finish();
++        }
++        SWITCH_SetDisplayMode(_this, display, &mode);
++        SDL_SendWindowEvent(switch_window, SDL_WINDOWEVENT_RESIZED, mode.w, mode.h);
++    } else if (switch_window->flags & SDL_WINDOW_RESIZABLE) {
++        SDL_SetWindowSize(switch_window, mode.w, mode.h);
++    }
++}
++
+ void
+ SWITCH_PumpEvents(_THIS)
+ {
+@@ -364,26 +452,17 @@ SWITCH_PumpEvents(_THIS)
+         SDL_SetMouseFocus(focus);
+     }
+ 
+-    // we don't want other inputs overlapping with software keyboard
+-    if(!SDL_IsTextInputActive()) {
+-        SWITCH_PollTouch();
+-        SWITCH_PollKeyboard();
+-        SWITCH_PollMouse();
+-    }
++    // Nothing overlaps with the software keyboard: the game waits while it is there.
++    SWITCH_PollTouch();
++    SWITCH_PollKeyboard();
++    SWITCH_PollMouse();
+     SWITCH_PollSwkb();
+ 
+-    // handle docked / un-docked modes
+-    // note that SDL_WINDOW_RESIZABLE is only possible in windowed mode,
+-    // so we don't care about current fullscreen/windowed status
+-    if(switch_window != NULL && switch_window->flags & SDL_WINDOW_RESIZABLE) {
+-        om = appletGetOperationMode();
+-        if(om != operationMode) {
+-            operationMode = om;
+-            if(operationMode == AppletOperationMode_Handheld) {
+-                SDL_SetWindowSize(switch_window, 1280, 720);
+-            } else {
+-                SDL_SetWindowSize(switch_window, 1920, 1080);
+-            }
++    // handle docked / un-docked modes. The game only listens while it has the focus.
++    if (switch_window != NULL && appletGetFocusState() == AppletFocusState_InFocus) {
++        om = SWITCH_OperationMode();
++        if (om != operationMode) {
++            SWITCH_FollowScreen(_this, om);
+         }
+     }
+ }
+diff --git a/src/video/switch/SDL_switchvideo.h b/src/video/switch/SDL_switchvideo.h
+index d34643ed4571e846129d15bbb2276007110611a7..443f30a5d00eb3d38d0b38d3cdc23ef9fd6d620a 100644
+--- a/src/video/switch/SDL_switchvideo.h
++++ b/src/video/switch/SDL_switchvideo.h
+@@ -36,6 +36,7 @@ typedef struct SDL_WindowData
+     EGLSurface egl_surface;
+ } SDL_WindowData;
+ 
++int SWITCH_EnsureSurface(_THIS, SDL_Window *window);
+ int SWITCH_VideoInit(_THIS);
+ void SWITCH_VideoQuit(_THIS);
+ void SWITCH_GetDisplayModes(_THIS, SDL_VideoDisplay *display);
