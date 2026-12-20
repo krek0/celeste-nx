@@ -1,0 +1,4286 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 91ccd91..2902a4f 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -102,6 +102,7 @@ add_library(FNA3D
+ 	src/FNA3D_Driver_OpenGL.c
+ 	src/FNA3D_Driver_Vulkan.c
+ 	src/FNA3D_Image.c
++	src/FNA3D_SplitShader.c
+ 	src/FNA3D_CommandBuffer.c
+ 	src/FNA3D_Memory.c
+ 	src/FNA3D_PipelineCache.c
+diff --git a/include/FNA3D.h b/include/FNA3D.h
+index c76df7e..33b40fe 100644
+--- a/include/FNA3D.h
++++ b/include/FNA3D.h
+@@ -1241,6 +1241,73 @@ FNA3DAPI void FNA3D_SetVertexBufferData(
+ 	FNA3D_SetDataOptions options
+ );
+ 
++/* Horizon port: writes the images of a SpriteBatch into the vertex buffer. The
++ * graphics thread works out the vertices, four of 24 bytes for each image.
++ *
++ * records:	SpriteBatch.SpriteRecord, 64 bytes each.
++ * count:	The number of images.
++ */
++FNA3DAPI void FNA3D_SetSpriteDataEXT(
++	FNA3D_Device *device,
++	FNA3D_Buffer *buffer,
++	int32_t offsetInBytes,
++	void* records,
++	int32_t count,
++	FNA3D_SetDataOptions options
++);
++
++/* Images that follow each other in the vertex buffer and have the same texture. */
++typedef struct FNA3D_SpriteRunEXT
++{
++	FNA3D_Texture *texture;
++	int32_t firstSprite;
++	int32_t spriteCount;
++} FNA3D_SpriteRunEXT;
++
++/* Draws several runs of images: the same as FNA3D_VerifySampler for sampler 0, then
++ * FNA3D_DrawIndexedPrimitives, for each of them. A draw with the same effect, states
++ * and vertex buffer has to come before. Returns 0, and draws nothing, if unsupported.
++ */
++FNA3DAPI uint8_t FNA3D_DrawSpriteRunsEXT(
++	FNA3D_Device *device,
++	FNA3D_SpriteRunEXT *runs,
++	int32_t count,
++	FNA3D_SamplerState *sampler,
++	FNA3D_Buffer *indices,
++	FNA3D_IndexElementSize indexElementSize
++);
++
++/* Horizon port: copies the top left part of a 2D color texture, point by point, to
++ * another one, or to the backbuffer if it is NULL. The states of the device stay as
++ * they are. No multisampling. Both have the format SURFACEFORMAT_COLOR.
++ *
++ * opaque:	If 1, the alpha of the copy is 1 everywhere. When the two textures are
++ *		the same, this is all that is done.
++ */
++FNA3DAPI void FNA3D_CopyTargetEXT(
++	FNA3D_Device *device,
++	FNA3D_Texture *from,
++	FNA3D_Texture *to,
++	int32_t width,
++	int32_t height,
++	uint8_t opaque
++);
++
++/* From the next FNA3D_VerifySampler on, effects read an alpha of 1 everywhere in this
++ * texture, or what it has if opaque is 0. What the texture has does not change.
++ */
++FNA3DAPI void FNA3D_SetTextureOpaqueEXT(
++	FNA3D_Device *device,
++	FNA3D_Texture *texture,
++	uint8_t opaque
++);
++
++/* Returns 1 if the two functions above can be used. */
++FNA3DAPI uint8_t FNA3D_SupportsCopyTargetEXT(FNA3D_Device *device);
++
++/* Returns 1 if FNA3D_SetSpriteDataEXT can be used. */
++FNA3DAPI uint8_t FNA3D_SupportsSpriteDataEXT(FNA3D_Device *device);
++
+ /* Pulls data from a region of the vertex buffer into a client pointer.
+  *
+  * buffer:		The vertex buffer to be read from.
+diff --git a/src/FNA3D.c b/src/FNA3D.c
+index 06f9983..0de5d69 100644
+--- a/src/FNA3D.c
++++ b/src/FNA3D.c
+@@ -1416,6 +1416,97 @@ uint8_t FNA3D_SupportsHardwareInstancing(FNA3D_Device *device)
+ 	return device->SupportsHardwareInstancing(device->driverData);
+ }
+ 
++void FNA3D_SetSpriteDataEXT(
++	FNA3D_Device *device,
++	FNA3D_Buffer *buffer,
++	int32_t offsetInBytes,
++	void* records,
++	int32_t count,
++	FNA3D_SetDataOptions options
++) {
++	if (!FNA3D_SupportsSpriteDataEXT(device))
++	{
++		return;
++	}
++	device->SetSpriteData(
++		device->driverData,
++		buffer,
++		offsetInBytes,
++		records,
++		count,
++		options
++	);
++}
++
++uint8_t FNA3D_DrawSpriteRunsEXT(
++	FNA3D_Device *device,
++	FNA3D_SpriteRunEXT *runs,
++	int32_t count,
++	FNA3D_SamplerState *sampler,
++	FNA3D_Buffer *indices,
++	FNA3D_IndexElementSize indexElementSize
++) {
++	if (device == NULL || device->DrawSpriteRuns == NULL)
++	{
++		return 0;
++	}
++	return device->DrawSpriteRuns(
++		device->driverData,
++		runs,
++		count,
++		sampler,
++		indices,
++		indexElementSize
++	);
++}
++
++void FNA3D_CopyTargetEXT(
++	FNA3D_Device *device,
++	FNA3D_Texture *from,
++	FNA3D_Texture *to,
++	int32_t width,
++	int32_t height,
++	uint8_t opaque
++) {
++	if (!FNA3D_SupportsCopyTargetEXT(device))
++	{
++		return;
++	}
++	device->CopyTarget(
++		device->driverData,
++		from,
++		to,
++		width,
++		height,
++		opaque
++	);
++}
++
++void FNA3D_SetTextureOpaqueEXT(
++	FNA3D_Device *device,
++	FNA3D_Texture *texture,
++	uint8_t opaque
++) {
++	if (texture != NULL && FNA3D_SupportsCopyTargetEXT(device))
++	{
++		device->SetTextureOpaque(texture, opaque);
++	}
++}
++
++uint8_t FNA3D_SupportsCopyTargetEXT(FNA3D_Device *device)
++{
++	return device != NULL && device->CopyTarget != NULL;
++}
++
++uint8_t FNA3D_SupportsSpriteDataEXT(FNA3D_Device *device)
++{
++#ifdef __SWITCH__
++	return device != NULL && device->SetSpriteData != NULL;
++#else
++	return 0;
++#endif
++}
++
+ uint8_t FNA3D_SupportsNoOverwrite(FNA3D_Device *device)
+ {
+ 	/* Not traced! */
+diff --git a/src/FNA3D_Driver.h b/src/FNA3D_Driver.h
+index e3febff..6538157 100644
+--- a/src/FNA3D_Driver.h
++++ b/src/FNA3D_Driver.h
+@@ -605,6 +605,32 @@ struct FNA3D_Device
+ 		int32_t vertexStride,
+ 		FNA3D_SetDataOptions options
+ 	);
++	/* Horizon port, or NULL. Only the OpenGL driver has it. */
++	uint8_t (*DrawSpriteRuns)(
++		FNA3D_Renderer *driverData,
++		FNA3D_SpriteRunEXT *runs,
++		int32_t count,
++		FNA3D_SamplerState *sampler,
++		FNA3D_Buffer *indices,
++		FNA3D_IndexElementSize indexElementSize
++	);
++	void (*CopyTarget)(
++		FNA3D_Renderer *driverData,
++		FNA3D_Texture *from,
++		FNA3D_Texture *to,
++		int32_t width,
++		int32_t height,
++		uint8_t opaque
++	);
++	void (*SetTextureOpaque)(FNA3D_Texture *texture, uint8_t opaque);
++	void (*SetSpriteData)(
++		FNA3D_Renderer *driverData,
++		FNA3D_Buffer *buffer,
++		int32_t offsetInBytes,
++		void* records,
++		int32_t count,
++		FNA3D_SetDataOptions options
++	);
+ 	void (*GetVertexBufferData)(
+ 		FNA3D_Renderer *driverData,
+ 		FNA3D_Buffer *buffer,
+diff --git a/src/FNA3D_Driver_OpenGL.c b/src/FNA3D_Driver_OpenGL.c
+index 8df63c7..e2fd7bc 100644
+--- a/src/FNA3D_Driver_OpenGL.c
++++ b/src/FNA3D_Driver_OpenGL.c
+@@ -28,6 +28,7 @@
+ 
+ #include "FNA3D_Driver.h"
+ #include "FNA3D_Driver_OpenGL.h"
++#include "FNA3D_SplitShader.h"
+ 
+ #include <SDL.h>
+ 
+@@ -45,10 +46,13 @@ typedef struct OpenGLRenderbuffer OpenGLRenderbuffer;
+ typedef struct OpenGLBuffer OpenGLBuffer;
+ typedef struct OpenGLEffect OpenGLEffect;
+ typedef struct OpenGLQuery OpenGLQuery;
++typedef struct SoftTarget SoftTarget; /* See FNA3D_Driver_OpenGL_soft.h */
+ 
+ struct OpenGLTexture /* Cast from FNA3D_Texture* */
+ {
+ 	uint32_t handle;
++	uint8_t cut;			/* An effect in two parts was drawn into it, see FNA3D_Driver_OpenGL_split.h */
++	uint32_t throughAlpha, asItIs;	/* The last picture where it was drawn that way */
+ 	GLenum target;
+ 	uint8_t hasMipmaps;
+ 	FNA3D_TextureAddressMode wrapS;
+@@ -73,10 +77,18 @@ struct OpenGLTexture /* Cast from FNA3D_Texture* */
+ 	};
+ 	OpenGLTexture *next; /* linked list */
+ 	uint8_t external;
++	uint8_t opaque; /* Alpha has to be read as 1 */
++	uint8_t readsOpaque; /* The same, as GL knows it */
++	uint8_t drawn; /* It was a target */
++	uint32_t changes; /* How many times its data was set */
++	SoftTarget *soft; /* May be held smaller than the size it has here */
+ };
+ 
+ static OpenGLTexture NullTexture =
+ {
++	0,
++	0,
++	0,
+ 	0,
+ 	GL_TEXTURE_2D,
+ 	0,
+@@ -151,6 +163,136 @@ typedef struct OpenGLVertexAttribute
+ 	uint32_t currentStride;
+ } OpenGLVertexAttribute;
+ 
++/* Horizon port: targets held smaller, see FNA3D_Driver_OpenGL_soft.h */
++
++#define SOFT_STEPS 16		/* Drawings between two clears */
++
++typedef struct SoftTexture /* What GL knows of a texture */
++{
++	GLuint handle;
++	FNA3D_TextureAddressMode wrapS, wrapT, wrapR;
++	FNA3D_TextureFilter filter;
++	float anisotropy;
++	int32_t maxMipmapLevel;
++	float lodBias;
++	uint8_t readsOpaque;
++} SoftTexture;
++
++struct SoftTarget
++{
++	SoftTexture other;		/* The one that is not used: the smaller one, or the whole one when it is small */
++	int32_t w, h, scale;		/* Of the smaller one */
++	uint8_t small;			/* It is the one that is used */
++	uint8_t never;			/* Something reads it in a way that needs all of it */
++	uint8_t broken;			/* Drawn into in a way that needs all of it, since the last clear */
++	FNA3D_SamplerState reads;	/* How the game reads it */
++	uint8_t formula;		/* Only formulas were drawn into it, no image as it is */
++	int32_t want;			/* How small from the next clear on */
++	int32_t count, known;		/* Drawings since the last clear, and usually */
++	uint32_t now[SOFT_STEPS], usual[SOFT_STEPS];
++	int32_t patience;		/* How many of them it takes */
++	int32_t same;			/* Clears in a row with the same drawings between them */
++	int32_t step, looks;		/* Which size is looked at, and how many times it was good */
++	uint32_t turns;
++	uint32_t next, asked;		/* Pictures: when to look again, when it was asked */
++	uint8_t askedSmall;
++	FNA3D_Rect part;		/* What the last drawing covers at most */
++	GLuint query;
++};
++
++/* Horizon port: effects drawn in two parts, see FNA3D_Driver_OpenGL_split.h */
++
++#define SPLIT_LISTS 61
++#define SPLIT_PICTURES 6
++#define SPLIT_USES 8		/* Of an effect in one picture */
++#define SPLIT_REGISTERS 64	/* Looked at to see that something changed */
++
++typedef struct SplitCorner { float x, y, z; uint32_t color; float u, v; } SplitCorner; /* Of a sprite, as FNA sends them */
++#define SPLIT_CONSTANTS 256
++#define SPLIT_ANSWERS 48
++
++typedef struct SplitAnswer { GLuint query; uint32_t asked; uint8_t known, seen; } SplitAnswer;
++
++typedef enum SplitPart
++{
++	SPLIT_SMALL,
++	SPLIT_LARGE,
++	SPLIT_CHECK
++} SplitPart;
++
++typedef struct SplitProgram
++{
++	GLuint handle;
++	GLint constants[2][3];
++	GLint flip, view, look, many, loose, turn, stride;
++} SplitProgram;
++
++typedef struct SplitUse /* The first, the second... time that an effect is drawn in a picture */
++{
++	int32_t level;		/* How small, 0 when it is drawn whole */
++	int32_t faults;		/* How often something was seen since the last choice */
++	int32_t trying;		/* Not this level, but one above it is being looked at */
++	uint8_t early;		/* Which of the two cuts */
++	uint8_t loose;		/* Too much detail for what nobody can see: a little can be */
++	uint8_t seen;		/* Its color is shown through its alpha, as far as is known */
++	uint8_t waiting;	/* The choice comes with the next picture, when that is known */
++
++	/* The choice, one look at a time */
++	uint8_t choosing;	/* 0: it is made. 1, 2: with the first cut, then the early one. 3: loosely */
++	int32_t probe, best;	/* The level that is looked at, and the best one of the first cut */
++	int32_t w, h;
++	uint32_t last, since;	/* Pictures: the last one, and that of the choice */
++	uint32_t ticks;		/* Milliseconds: the last one */
++	uint32_t next, asked;	/* When to look again, when it was asked */
++	uint32_t looks;
++	GLuint query;
++	float floats[SPLIT_REGISTERS * 4];
++	int ints[16 * 4];
++	unsigned char bools[16];
++	uint8_t moves[SPLIT_REGISTERS], changed[SPLIT_REGISTERS];
++
++	/* What moves: two small pictures, the second one a little later than now, and everything between them for the pictures shown until then */
++	GLuint kept[2];
++	int32_t keptW, keptH;
++	uint8_t keyed, from, keptEarly;	/* Both are there, and which one comes first */
++	uint8_t askedBetween;		/* It was between the two when it was looked at */
++	uint8_t larger;			/* One size more than alone, to be further apart */
++	int32_t turns, goodTurns, told;	/* How many pictures apart, and the most that was looked at without seeing it */
++	int32_t hurried;		/* How many times in a row they were of no use */
++	uint32_t grow;			/* When to try them further apart */
++	uint8_t placed;
++	SplitCorner corners[4];		/* Where it was drawn the last time */
++	SplitCorner room[2][2];		/* The first and the last corner of the two small pictures */
++	float keys[2][SPLIT_REGISTERS * 4], step[SPLIT_REGISTERS * 4];
++	float span, askedSpan;		/* How far apart they may be, and were when it was looked at */
++} SplitUse;
++
++typedef struct SplitEffect
++{
++	struct SplitEffect *next;
++	const void *vs, *ps;
++	GLuint whole;		/* The program of MojoShader */
++	uint8_t usable;		/* 1: the usual cut, 2: the early one */
++	uint8_t built;
++	SplitShader text[2];
++	SplitProgram programs[2][3];
++	char *few;		/* A blur with fewer reads, see SplitShader_FewReads */
++	FewReads reads;
++	SplitProgram fewer;
++	int32_t registers;
++	uint8_t manyRegisters;	/* More than SPLIT_REGISTERS */
++	uint32_t picture;
++	int32_t used, usedLast;
++	SplitUse uses[SPLIT_USES];
++} SplitEffect;
++
++typedef struct SplitPicture
++{
++	GLuint handle;
++	int32_t w, h;
++	uint32_t last;
++} SplitPicture;
++
+ typedef struct OpenGLRenderer /* Cast from FNA3D_Renderer* */
+ {
+ 	/* Associated FNA3D_Device */
+@@ -283,6 +425,46 @@ typedef struct OpenGLRenderer /* Cast from FNA3D_Renderer* */
+ 	uint8_t renderTargetBound;
+ 	uint8_t effectApplied;
+ 
++	/* Effects drawn in two parts */
++	struct
++	{
++		uint8_t enabled, querying;
++		int32_t forced;
++		uint32_t picture;	/* Grows with every picture shown */
++		uint32_t drawn, served, lost;
++		uint32_t listened;
++		SplitAnswer answers[SPLIT_ANSWERS];	/* What the chip was asked, see Split_Listen */
++		uint32_t probed;	/* The picture of the last look for a choice: one in each picture is enough */
++		uint8_t reuse;		/* 0: a small picture serves once. 2: badly on purpose, for the tests */
++		float turn;		/* Where between the two small pictures, 0 when there is only one */
++		SplitCorner corners[4];	/* The last sprite sent, when it was alone */
++		uint32_t cornersBuffer;	/* Where it is, 0 when it was not alone */
++		int32_t cornersAt;
++		GLuint room;		/* The corners of the small pictures drawn in advance */
++		GLuint framebuffer, attached;
++		GLuint readFramebuffer, downTexture;
++		int32_t downW, downH;
++		SplitPicture pictures[SPLIT_PICTURES];
++		SplitEffect *effects[SPLIT_LISTS];
++		OpenGLTexture *target;	/* What is drawn into, NULL for the screen */
++		float floats[SPLIT_CONSTANTS * 4];
++		GLint ints[SPLIT_CONSTANTS * 4];
++		GLint bools[SPLIT_CONSTANTS];
++	} split;
++
++	/* Targets held smaller */
++	struct
++	{
++		uint8_t enabled;
++		int32_t forced;
++		uint32_t made;
++		OpenGLTexture *target;	/* What is drawn into, when it may be smaller */
++		FNA3D_Viewport viewport;	/* As the game asked */
++		FNA3D_Rect scissor;
++		GLuint program, picture, framebuffer;
++		GLint size, part, look, small;
++	} soft;
++
+ 	/* Point Sprite Toggle */
+ 	uint8_t togglePointSprite;
+ 
+@@ -314,6 +496,9 @@ typedef struct OpenGLRenderer /* Cast from FNA3D_Renderer* */
+ 	#include "FNA3D_Driver_OpenGL_glfuncs.h"
+ } OpenGLRenderer;
+ 
++/* MojoShader only knows its own context. */
++static OpenGLRenderer *splitRenderer;
++
+ /* XNA->OpenGL Translation Arrays */
+ 
+ static int32_t XNAToGL_TextureFormat[] =
+@@ -1194,10 +1379,23 @@ static void OPENGL_GetBackbufferSize(
+ 
+ /* Quit */
+ 
++static void Split_Destroy(OpenGLRenderer *renderer);
++static void Split_Listen(OpenGLRenderer *renderer);
++static void Soft_Destroy(OpenGLRenderer *renderer);
++static void Soft_Clear(OpenGLRenderer *renderer);
++static void OPENGL_VerifySampler(FNA3D_Renderer *driverData, int32_t index, FNA3D_Texture *texture, FNA3D_SamplerState *sampler);
++
+ static void OPENGL_DestroyDevice(FNA3D_Device *device)
+ {
+ 	OpenGLRenderer *renderer = (OpenGLRenderer*) device->driverData;
+ 
++	Split_Destroy(renderer);
++	Soft_Destroy(renderer);
++	if (splitRenderer == renderer)
++	{
++		splitRenderer = NULL;
++	}
++
+ 	if (renderer->useCoreProfile)
+ 	{
+ 		renderer->glBindVertexArray(0);
+@@ -1434,6 +1632,8 @@ static void OPENGL_SwapBuffers(
+ 		SDL_GL_SwapWindow((SDL_Window*) overrideWindowHandle);
+ 	}
+ 
++	renderer->split.picture += 1;
++
+ 	/* Run any threaded commands */
+ 	ExecuteCommands(renderer);
+ 
+@@ -1461,6 +1661,10 @@ static void OPENGL_Clear(
+ 	}
+ 
+ 	clearTarget = (options & FNA3D_CLEAROPTIONS_TARGET) != 0;
++	if (clearTarget)
++	{
++		Soft_Clear(renderer);
++	}
+ 	clearDepth = (options & FNA3D_CLEAROPTIONS_DEPTHBUFFER) != 0;
+ 	clearStencil = (options & FNA3D_CLEAROPTIONS_STENCIL) != 0;
+ 
+@@ -1554,6 +1758,9 @@ static void OPENGL_Clear(
+ 	}
+ }
+ 
++#include "FNA3D_Driver_OpenGL_split.h"
++#include "FNA3D_Driver_OpenGL_soft.h"
++
+ static void OPENGL_DrawIndexedPrimitives(
+ 	FNA3D_Renderer *driverData,
+ 	FNA3D_PrimitiveType primitiveType,
+@@ -1571,6 +1778,23 @@ static void OPENGL_DrawIndexedPrimitives(
+ 
+ 	BindIndexBuffer(renderer, buffer->handle);
+ 
++	Split_Note(renderer);
++	Soft_Draw(renderer, primitiveType == FNA3D_PRIMITIVETYPE_TRIANGLELIST ? primitiveCount : INT32_MAX, renderer->textures[0]);
++
++	/* Horizon port: one rectangle, whose two halves do not cover each other */
++	if (renderer->split.enabled && primitiveCount <= 2 && primitiveType == FNA3D_PRIMITIVETYPE_TRIANGLELIST)
++	{
++		const SplitDraw draw = {
++			XNAToGL_Primitive[primitiveType], XNAToGL_IndexType[indexElementSize],
++			0, PrimitiveVerts(primitiveType, primitiveCount), baseVertex, minVertexIndex, minVertexIndex + numVertices - 1,
++			(void*) (size_t) (startIndex * IndexSize(indexElementSize)), 1
++		};
++		if (Split_TryDraw(renderer, &draw))
++		{
++			return;
++		}
++	}
++
+ 	tps = (	renderer->togglePointSprite &&
+ 		primitiveType == FNA3D_PRIMITIVETYPE_POINTLIST_EXT	);
+ 	if (tps)
+@@ -1641,6 +1865,8 @@ static void OPENGL_DrawInstancedPrimitives(
+ 		renderer->glTexEnvi(GL_POINT_SPRITE, GL_COORD_REPLACE, GL_TRUE);
+ 	}
+ 
++	Soft_Draw(renderer, INT32_MAX, renderer->textures[0]);
++
+ 	/* Draw! */
+ 	if (renderer->supports_ARB_draw_elements_base_vertex)
+ 	{
+@@ -1688,6 +1914,9 @@ static void OPENGL_DrawPrimitives(
+ 		renderer->glTexEnvi(GL_POINT_SPRITE, GL_COORD_REPLACE, GL_TRUE);
+ 	}
+ 
++	Split_Note(renderer);
++	Soft_Draw(renderer, primitiveType == FNA3D_PRIMITIVETYPE_TRIANGLELIST ? primitiveCount : INT32_MAX, renderer->textures[0]);
++
+ 	/* Draw! */
+ 	renderer->glDrawArrays(
+ 		XNAToGL_Primitive[primitiveType],
+@@ -1716,6 +1945,8 @@ static void OPENGL_SetViewport(FNA3D_Renderer *driverData, FNA3D_Viewport *viewp
+ 		OPENGL_GetBackbufferSize(driverData, &bbw, &bbh);
+ 		vp.y = bbh - viewport->y - viewport->h;
+ 	}
++	renderer->soft.viewport = vp;
++	vp = Soft_Viewport(renderer);
+ 
+ 	if (	vp.x != renderer->viewport.x ||
+ 		vp.y != renderer->viewport.y ||
+@@ -1766,6 +1997,8 @@ static void OPENGL_SetScissorRect(FNA3D_Renderer *driverData, FNA3D_Rect *scisso
+ 		OPENGL_GetBackbufferSize(driverData, &bbw, &bbh);
+ 		sr.y = bbh - scissor->y - scissor->h;
+ 	}
++	renderer->soft.scissor = sr;
++	sr = Soft_Scissor(renderer);
+ 
+ 	if (	sr.x != renderer->scissorRect.x ||
+ 		sr.y != renderer->scissorRect.y ||
+@@ -2248,6 +2481,7 @@ static void OPENGL_VerifySampler(
+ ) {
+ 	OpenGLRenderer *renderer = (OpenGLRenderer*) driverData;
+ 	OpenGLTexture *tex = (OpenGLTexture*) texture;
++	FNA3D_SamplerState small;
+ 
+ 	if (texture == NULL)
+ 	{
+@@ -2268,6 +2502,20 @@ static void OPENGL_VerifySampler(
+ 		return;
+ 	}
+ 
++	if (tex->soft != NULL)
++	{
++		tex->soft->reads = *sampler;
++		if (tex->soft->small)
++		{
++			/* Always in a straight line between its points, and never from the other side */
++			small = *sampler;
++			small.addressU = small.addressV = FNA3D_TEXTUREADDRESSMODE_CLAMP;
++			small.filter = FNA3D_TEXTUREFILTER_LINEAR;
++			small.maxMipLevel = 0;
++			sampler = &small;
++		}
++	}
++
+ 	if (	tex == renderer->textures[index] &&
+ 		sampler->addressU == tex->wrapS &&
+ 		sampler->addressV == tex->wrapT &&
+@@ -2275,7 +2523,8 @@ static void OPENGL_VerifySampler(
+ 		sampler->filter == tex->filter &&
+ 		sampler->maxAnisotropy == tex->anisotropy &&
+ 		sampler->maxMipLevel == tex->maxMipmapLevel &&
+-		sampler->mipMapLevelOfDetailBias == tex->lodBias	)
++		sampler->mipMapLevelOfDetailBias == tex->lodBias &&
++		tex->opaque == tex->readsOpaque	)
+ 	{
+ 		/* Nothing's changing, forget it. */
+ 		return;
+@@ -2299,6 +2548,16 @@ static void OPENGL_VerifySampler(
+ 		renderer->textures[index] = tex;
+ 	}
+ 
++	if (tex->opaque != tex->readsOpaque)
++	{
++		tex->readsOpaque = tex->opaque;
++		renderer->glTexParameteri(
++			tex->target,
++			GL_TEXTURE_SWIZZLE_A,
++			tex->opaque ? GL_ONE : GL_ALPHA
++		);
++	}
++
+ 	/* Apply the sampler states to the GL texture */
+ 	if (sampler->addressU != tex->wrapS)
+ 	{
+@@ -2563,6 +2822,9 @@ static void OPENGL_SetRenderTargets(
+ 	int32_t i;
+ 	GLuint handle;
+ 
++	Split_Listen(renderer);
++	Soft_Leave(renderer);
++
+ 	/* Bind the right framebuffer, if needed */
+ 	if (numRenderTargets <= 0)
+ 	{
+@@ -2573,6 +2835,7 @@ static void OPENGL_SetRenderTargets(
+ 				renderer->realBackbufferFBO
+ 		);
+ 		renderer->renderTargetBound = 0;
++		renderer->split.target = NULL;
+ 		ApplySRGBFlag(renderer, renderer->backbuffer->isSrgb);
+ 		return;
+ 	}
+@@ -2580,7 +2843,9 @@ static void OPENGL_SetRenderTargets(
+ 	{
+ 		BindFramebuffer(renderer, renderer->targetFramebuffer);
+ 		renderer->renderTargetBound = 1;
++		renderer->split.target = (OpenGLTexture*) renderTargets[0].texture;
+ 	}
++	Soft_Enter(renderer, renderTargets, numRenderTargets, depthStencilBuffer != NULL);
+ 
+ 	for (i = 0; i < numRenderTargets; i += 1)
+ 	{
+@@ -2752,6 +3017,7 @@ static void OPENGL_SetRenderTargets(
+ 		}
+ 		renderer->currentRenderbuffer = handle;
+ 	}
++	Soft_Place(renderer);
+ }
+ 
+ static void OPENGL_ResolveTarget(
+@@ -2840,6 +3106,125 @@ static void OPENGL_ResolveTarget(
+ 	}
+ }
+ 
++static void OPENGL_SetTextureOpaque(FNA3D_Texture *texture, uint8_t opaque)
++{
++	((OpenGLTexture*) texture)->opaque = opaque;
++}
++
++static void OPENGL_CopyTarget(
++	FNA3D_Renderer *driverData,
++	FNA3D_Texture *from,
++	FNA3D_Texture *to,
++	int32_t width,
++	int32_t height,
++	uint8_t opaque
++) {
++	OpenGLRenderer *renderer = (OpenGLRenderer*) driverData;
++	GLuint prevRead = renderer->currentReadFramebuffer;
++	GLuint prevDraw = renderer->currentDrawFramebuffer;
++	int32_t bottom = 0, top = height;
++
++	Soft_Never(renderer, (OpenGLTexture*) from, "it is copied");
++	if (to != NULL)
++	{
++		Soft_Never(renderer, (OpenGLTexture*) to, "it is copied into");
++	}
++
++	if (renderer->scissorTestEnable)
++	{
++		renderer->glDisable(GL_SCISSOR_TEST);
++	}
++
++	if (to == NULL)
++	{
++		/* The first row is the lowest one there. */
++		OPENGL_GetBackbufferSize(driverData, &bottom, &top);
++		bottom = top;
++		top -= height;
++		BindDrawFramebuffer(
++			renderer,
++			renderer->backbuffer->type == BACKBUFFER_TYPE_OPENGL ?
++				renderer->backbuffer->opengl.handle :
++				renderer->realBackbufferFBO
++		);
++	}
++	else
++	{
++		BindDrawFramebuffer(renderer, renderer->resolveFramebufferDraw);
++		renderer->glFramebufferTexture2D(
++			GL_DRAW_FRAMEBUFFER,
++			GL_COLOR_ATTACHMENT0,
++			GL_TEXTURE_2D,
++			((OpenGLTexture*) to)->handle,
++			0
++		);
++	}
++
++	if (from != to)
++	{
++		BindReadFramebuffer(renderer, renderer->resolveFramebufferRead);
++		renderer->glFramebufferTexture2D(
++			GL_READ_FRAMEBUFFER,
++			GL_COLOR_ATTACHMENT0,
++			GL_TEXTURE_2D,
++			((OpenGLTexture*) from)->handle,
++			0
++		);
++		renderer->glBlitFramebuffer(
++			0, 0, width, height,
++			0, bottom, width, top,
++			GL_COLOR_BUFFER_BIT,
++			GL_NEAREST
++		);
++		renderer->glFramebufferTexture2D(
++			GL_READ_FRAMEBUFFER,
++			GL_COLOR_ATTACHMENT0,
++			GL_TEXTURE_2D,
++			0,
++			0
++		);
++	}
++
++	if (opaque)
++	{
++		renderer->glColorMask(0, 0, 0, 1);
++		if (renderer->currentClearColor.w != 1.0f)
++		{
++			renderer->currentClearColor.w = 1.0f;
++			renderer->glClearColor(
++				renderer->currentClearColor.x,
++				renderer->currentClearColor.y,
++				renderer->currentClearColor.z,
++				1.0f
++			);
++		}
++		renderer->glClear(GL_COLOR_BUFFER_BIT);
++		renderer->glColorMask(
++			(renderer->colorWriteEnable & FNA3D_COLORWRITECHANNELS_RED) != 0,
++			(renderer->colorWriteEnable & FNA3D_COLORWRITECHANNELS_GREEN) != 0,
++			(renderer->colorWriteEnable & FNA3D_COLORWRITECHANNELS_BLUE) != 0,
++			(renderer->colorWriteEnable & FNA3D_COLORWRITECHANNELS_ALPHA) != 0
++		);
++	}
++
++	if (to != NULL)
++	{
++		renderer->glFramebufferTexture2D(
++			GL_DRAW_FRAMEBUFFER,
++			GL_COLOR_ATTACHMENT0,
++			GL_TEXTURE_2D,
++			0,
++			0
++		);
++	}
++	BindReadFramebuffer(renderer, prevRead);
++	BindDrawFramebuffer(renderer, prevDraw);
++	if (renderer->scissorTestEnable)
++	{
++		renderer->glEnable(GL_SCISSOR_TEST);
++	}
++}
++
+ /* Backbuffer Functions */
+ 
+ static void OPENGL_INTERNAL_CreateBackbuffer(
+@@ -3482,8 +3867,8 @@ static inline OpenGLTexture* OPENGL_INTERNAL_CreateTexture(
+ 	FNA3D_SurfaceFormat format,
+ 	int32_t levelCount
+ ) {
+-	OpenGLTexture* result = (OpenGLTexture*) SDL_malloc(
+-		sizeof(OpenGLTexture)
++	OpenGLTexture* result = (OpenGLTexture*) SDL_calloc(
++		1, sizeof(OpenGLTexture)
+ 	);
+ 
+ 	renderer->glGenTextures(1, &result->handle);
+@@ -3499,6 +3884,8 @@ static inline OpenGLTexture* OPENGL_INTERNAL_CreateTexture(
+ 	result->format = format;
+ 	result->next = NULL;
+ 	result->external = 0;
++	result->opaque = 0;
++	result->readsOpaque = 0;
+ 
+ 	BindTexture(renderer, result);
+ 	renderer->glTexParameteri(
+@@ -3799,6 +4186,11 @@ static void OPENGL_INTERNAL_DestroyTexture(
+ 	OpenGLTexture *texture
+ ) {
+ 	int32_t i;
++	if (renderer->split.target == texture)
++	{
++		renderer->split.target = NULL;
++	}
++	Soft_Forget(renderer, texture);
+ 	for (i = 0; i < renderer->numAttachments; i += 1)
+ 	{
+ 		if (texture->handle == renderer->currentAttachments[i])
+@@ -3874,6 +4266,8 @@ static void OPENGL_SetTextureData2D(
+ 		return;
+ 	}
+ 
++	glTexture->changes += 1;
++	Soft_Never(renderer, glTexture, "its data is set");
+ 	BindTexture(renderer, glTexture);
+ 
+ 	glFormat = XNAToGL_TextureFormat[glTexture->format];
+@@ -4152,6 +4546,7 @@ static void OPENGL_GetTextureData2D(
+ 		return;
+ 	}
+ 
++	Soft_Never(renderer, (OpenGLTexture*) texture, "its data is read");
+ 	if (level == 0 && OPENGL_INTERNAL_ReadTargetIfApplicable(
+ 		driverData,
+ 		texture,
+@@ -4193,6 +4588,35 @@ static void OPENGL_GetTextureData2D(
+ 	}
+ 	else
+ 	{
++		/* Only the part that is asked for: a small picture inside an atlas
++		 * of 4096x4096 made a copy of 64 MB in memory, for a few pixels.
++		 */
++		if (	glTexture->format == FNA3D_SURFACEFORMAT_COLOR &&
++			x >= 0 && y >= 0 && x + w <= textureWidth && y + h <= textureHeight	)
++		{
++			GLuint prevRead = renderer->currentReadFramebuffer;
++			GLuint prevDraw = renderer->currentDrawFramebuffer;
++			BindFramebuffer(renderer, renderer->resolveFramebufferRead);
++			renderer->glFramebufferTexture2D(
++				GL_FRAMEBUFFER,
++				GL_COLOR_ATTACHMENT0,
++				GL_TEXTURE_2D,
++				glTexture->handle,
++				level
++			);
++			renderer->glReadPixels(x, y, w, h, GL_RGBA, GL_UNSIGNED_BYTE, data);
++			renderer->glFramebufferTexture2D(
++				GL_FRAMEBUFFER,
++				GL_COLOR_ATTACHMENT0,
++				GL_TEXTURE_2D,
++				0,
++				0
++			);
++			BindReadFramebuffer(renderer, prevRead);
++			BindDrawFramebuffer(renderer, prevDraw);
++			return;
++		}
++
+ 		glFormatSize = Texture_GetFormatSize(glTexture->format);
+ 
+ 		/* Get the whole texture... */
+@@ -4616,6 +5040,13 @@ static void OPENGL_SetVertexBufferData(
+ 	}
+ 
+ 	BindVertexBuffer(renderer, glBuffer->handle);
++	renderer->split.cornersBuffer = 0;
++	if (elementCount * vertexStride == sizeof(renderer->split.corners))
++	{
++		SDL_memcpy(renderer->split.corners, data, sizeof(renderer->split.corners));
++		renderer->split.cornersBuffer = glBuffer->handle;
++		renderer->split.cornersAt = offsetInBytes;
++	}
+ 
+ 	/* FIXME: Staging buffer for elementSizeInBytes < vertexStride! */
+ 
+@@ -4627,6 +5058,35 @@ static void OPENGL_SetVertexBufferData(
+ 			NULL,
+ 			glBuffer->dynamic
+ 		);
++
++#ifdef __SWITCH__
++		/* Horizon port: keep streamed vertex uploads on Mesa's GL thread.
++		 * Mesa 20.1 drains the queue for commands larger than a batch,
++		 * which this port raises from 8 to 32 KiB: every full batch
++		 * costs a lock and a wakeup, and too many stall this thread.
++		 * Reserve 64 bytes for the header and alignment. Both SpriteBatch
++		 * and PrepareUserVertexBuffer pass byte counts and discard once.
++		 */
++		if (glBuffer->dynamic == GL_STREAM_DRAW && offsetInBytes == 0 &&
++			elementSizeInBytes == 1 && vertexStride == 1 &&
++			data != NULL && elementCount <= glBuffer->size)
++		{
++			const int32_t chunk = 32768 - 64;
++			while (elementCount > chunk)
++			{
++				renderer->glBufferSubData(
++					GL_ARRAY_BUFFER,
++					offsetInBytes,
++					chunk,
++					data
++				);
++				offsetInBytes += chunk;
++				data = (uint8_t*) data + chunk;
++				elementCount -= chunk;
++			}
++			/* The original call uploads the last (possibly full) chunk. */
++		}
++#endif
+ 	}
+ 
+ 	renderer->glBufferSubData(
+@@ -4637,6 +5097,141 @@ static void OPENGL_SetVertexBufferData(
+ 	);
+ }
+ 
++#ifdef __SWITCH__
++/* host/sprites.c, and glthread_bufferobj.c in Mesa */
++extern void CelesteSprites(void *vertices, const void *records, int count);
++extern void CelesteSpriteData(GLintptr offset, const void *records, int count);
++
++static void OPENGL_SetSpriteData(
++	FNA3D_Renderer *driverData,
++	FNA3D_Buffer *buffer,
++	int32_t offsetInBytes,
++	void* records,
++	int32_t count,
++	FNA3D_SetDataOptions options
++) {
++	OpenGLRenderer *renderer = (OpenGLRenderer*) driverData;
++	OpenGLBuffer *glBuffer = (OpenGLBuffer*) buffer;
++	void *vertices;
++
++	if (renderer->threadID != SDL_ThreadID())
++	{
++		vertices = SDL_malloc(count * 96);
++		CelesteSprites(vertices, records, count);
++		OPENGL_SetVertexBufferData(
++			driverData,
++			buffer,
++			offsetInBytes,
++			vertices,
++			count * 96,
++			1,
++			1,
++			options
++		);
++		SDL_free(vertices);
++		return;
++	}
++
++	BindVertexBuffer(renderer, glBuffer->handle);
++	renderer->split.cornersBuffer = 0;
++	if (count == 1)
++	{
++		CelesteSprites(renderer->split.corners, records, 1);
++		renderer->split.cornersBuffer = glBuffer->handle;
++		renderer->split.cornersAt = offsetInBytes;
++	}
++	if (options == FNA3D_SETDATAOPTIONS_DISCARD)
++	{
++		renderer->glBufferData(
++			GL_ARRAY_BUFFER,
++			glBuffer->size,
++			NULL,
++			glBuffer->dynamic
++		);
++	}
++	CelesteSpriteData((GLintptr) offsetInBytes, records, count);
++}
++
++/* glthread_bufferobj.c in Mesa */
++typedef struct { GLuint texture; GLint first; GLint count; } CelesteRun;
++extern void CelesteSpriteRuns(const CelesteRun *runs, int count, GLenum type);
++
++static uint8_t OPENGL_DrawSpriteRuns(
++	FNA3D_Renderer *driverData,
++	FNA3D_SpriteRunEXT *runs,
++	int32_t count,
++	FNA3D_SamplerState *sampler,
++	FNA3D_Buffer *indices,
++	FNA3D_IndexElementSize indexElementSize
++) {
++	OpenGLRenderer *renderer = (OpenGLRenderer*) driverData;
++	OpenGLTexture *tex;
++	CelesteRun ready[128];
++	int32_t i, waiting = 0;
++
++	if (	!renderer->supports_ARB_draw_elements_base_vertex ||
++		renderer->threadID != SDL_ThreadID()	)
++	{
++		return 0;
++	}
++
++	BindIndexBuffer(renderer, ((OpenGLBuffer*) indices)->handle);
++	for (i = 0; i < count; i += 1)
++	{
++		tex = (OpenGLTexture*) runs[i].texture;
++
++		/* The same conditions as in VerifySampler: only the texture has to be bound. */
++		if (	tex->target == GL_TEXTURE_2D &&
++			tex->soft == NULL &&
++			(renderer->soft.target == NULL || renderer->soft.target->soft->broken) &&
++			renderer->textures[0]->target == GL_TEXTURE_2D &&
++			sampler->addressU == tex->wrapS &&
++			sampler->addressV == tex->wrapT &&
++			sampler->addressW == tex->wrapR &&
++			sampler->filter == tex->filter &&
++			sampler->maxAnisotropy == tex->anisotropy &&
++			sampler->maxMipLevel == tex->maxMipmapLevel &&
++			(renderer->useES3 || sampler->mipMapLevelOfDetailBias == tex->lodBias)	)
++		{
++			ready[waiting].texture = tex->handle;
++			ready[waiting].first = runs[i].firstSprite;
++			ready[waiting].count = runs[i].spriteCount;
++			waiting += 1;
++			renderer->textures[0] = tex;
++			if (waiting == 128)
++			{
++				CelesteSpriteRuns(ready, waiting, XNAToGL_IndexType[indexElementSize]);
++				waiting = 0;
++			}
++			continue;
++		}
++
++		if (waiting > 0)
++		{
++			CelesteSpriteRuns(ready, waiting, XNAToGL_IndexType[indexElementSize]);
++			waiting = 0;
++		}
++		OPENGL_VerifySampler(driverData, 0, runs[i].texture, sampler);
++		OPENGL_DrawIndexedPrimitives(
++			driverData,
++			FNA3D_PRIMITIVETYPE_TRIANGLELIST,
++			runs[i].firstSprite * 4,
++			0,
++			runs[i].spriteCount * 4,
++			0,
++			runs[i].spriteCount * 2,
++			indices,
++			indexElementSize
++		);
++	}
++	if (waiting > 0)
++	{
++		CelesteSpriteRuns(ready, waiting, XNAToGL_IndexType[indexElementSize]);
++	}
++	return 1;
++}
++#endif
++
+ static void OPENGL_GetVertexBufferData(
+ 	FNA3D_Renderer *driverData,
+ 	FNA3D_Buffer *buffer,
+@@ -4882,6 +5477,10 @@ static void MOJOSHADERCALL OPENGL_INTERNAL_DeleteShader(
+ 	void *shader
+ ) {
+ 	MOJOSHADER_glShader *glShader = (MOJOSHADER_glShader*) shader;
++	if (splitRenderer != NULL)
++	{
++		Split_ShaderGone(splitRenderer, shader);
++	}
+ 	MOJOSHADER_glDeleteShader(glShader);
+ }
+ 
+@@ -5202,6 +5801,7 @@ static void OPENGL_QueryBegin(FNA3D_Renderer *driverData, FNA3D_Query *query)
+ 
+ 	SDL_assert(renderer->supports_ARB_occlusion_query);
+ 
++	renderer->split.querying = 1;
+ 	renderer->glBeginQuery(
+ 		GL_SAMPLES_PASSED,
+ 		glQuery->handle
+@@ -5215,6 +5815,7 @@ static void OPENGL_QueryEnd(FNA3D_Renderer *driverData, FNA3D_Query *query)
+ 	SDL_assert(renderer->supports_ARB_occlusion_query);
+ 
+ 	/* May need to check active queries...? */
++	renderer->split.querying = 0;
+ 	renderer->glEndQuery(
+ 		GL_SAMPLES_PASSED
+ 	);
+@@ -5433,8 +6034,8 @@ static FNA3D_Texture* OPENGL_CreateSysTexture(
+ 		return NULL;
+ 	}
+ 
+-	result = (OpenGLTexture*) SDL_malloc(
+-		sizeof(OpenGLTexture)
++	result = (OpenGLTexture*) SDL_calloc(
++		1, sizeof(OpenGLTexture)
+ 	);
+ 
+ 	SDL_zerop(result);
+@@ -5843,6 +6444,15 @@ FNA3D_Device* OPENGL_CreateDevice(
+ 	/* Create the FNA3D_Device */
+ 	result = (FNA3D_Device*) SDL_malloc(sizeof(FNA3D_Device));
+ 	ASSIGN_DRIVER(OPENGL)
++	result->CopyTarget = OPENGL_CopyTarget;
++	result->SetTextureOpaque = OPENGL_SetTextureOpaque;
++#ifdef __SWITCH__
++	result->SetSpriteData = OPENGL_SetSpriteData;
++	result->DrawSpriteRuns = OPENGL_DrawSpriteRuns;
++#else
++	result->SetSpriteData = NULL;
++	result->DrawSpriteRuns = NULL;
++#endif
+ 
+ 	/* Init the OpenGLRenderer */
+ 	renderer = (OpenGLRenderer*) SDL_malloc(sizeof(OpenGLRenderer));
+@@ -6002,6 +6612,22 @@ FNA3D_Device* OPENGL_CreateDevice(
+ 	MOJOSHADER_glMakeContextCurrent(renderer->shaderContext);
+ 	FNA3D_LogInfo("MojoShader Profile: %s", renderer->shaderProfile);
+ 
++	/* Horizon port: the long formulas of the effects in smaller pictures */
++	renderer->split.enabled = (
++		renderer->supports_OwnPrograms &&
++		renderer->supports_ARB_occlusion_query &&
++		(renderer->useES3 || renderer->supports_ARB_framebuffer_object) &&
++		SDL_strncmp(renderer->shaderProfile, "glsl", 4) == 0 &&
++		SDL_strcmp(renderer->shaderProfile, "glspirv") != 0 &&
++		!SDL_GetHintBoolean("FNA3D_WHOLE_EFFECTS", SDL_FALSE)
++	);
++	renderer->split.forced = SDL_GetHint("FNA3D_SPLIT_SCALE") != NULL ? SDL_atoi(SDL_GetHint("FNA3D_SPLIT_SCALE")) : -1;
++	renderer->split.reuse = SDL_GetHint("FNA3D_SPLIT_REUSE") != NULL ? (uint8_t) SDL_atoi(SDL_GetHint("FNA3D_SPLIT_REUSE")) : 1;
++	renderer->split.picture = 1000;
++	renderer->soft.enabled = renderer->split.enabled && !SDL_GetHintBoolean("FNA3D_WHOLE_TARGETS", SDL_FALSE);
++	renderer->soft.forced = SDL_GetHint("FNA3D_SOFT") != NULL ? SDL_atoi(SDL_GetHint("FNA3D_SOFT")) : 0;
++	splitRenderer = renderer;
++
+ 	/* Some users might want pixely upscaling... */
+ 	renderer->backbufferScaleMode = SDL_GetHintBoolean(
+ 		"FNA3D_BACKBUFFER_SCALE_NEAREST", 0
+diff --git a/src/FNA3D_Driver_OpenGL.h b/src/FNA3D_Driver_OpenGL.h
+index f766c3a..9c958d6 100644
+--- a/src/FNA3D_Driver_OpenGL.h
++++ b/src/FNA3D_Driver_OpenGL.h
+@@ -166,6 +166,7 @@ typedef unsigned char	GLboolean;
+ 
+ /* Texture Formats */
+ #define GL_RED  					0x1903
++#define GL_TEXTURE_SWIZZLE_A				0x8E45
+ #define GL_ALPHA					0x1906
+ #define GL_RGB  					0x1907
+ #define GL_RGBA 					0x1908
+@@ -250,6 +251,15 @@ typedef unsigned char	GLboolean;
+ #define GL_QUERY_RESULT 				0x8866
+ #define GL_QUERY_RESULT_AVAILABLE			0x8867
+ #define GL_SAMPLES_PASSED				0x8914
++#define GL_ANY_SAMPLES_PASSED				0x8C2F
++
++/* Programs */
++#define GL_FRAGMENT_SHADER				0x8B30
++#define GL_VERTEX_SHADER				0x8B31
++#define GL_SHADER_TYPE					0x8B4F
++#define GL_COMPILE_STATUS				0x8B81
++#define GL_LINK_STATUS					0x8B82
++#define GL_CURRENT_PROGRAM				0x8B8D
+ 
+ /* Multisampling */
+ #define GL_MULTISAMPLE  				0x809D
+diff --git a/src/FNA3D_Driver_OpenGL_glfuncs.h b/src/FNA3D_Driver_OpenGL_glfuncs.h
+index a121f71..71f8d91 100644
+--- a/src/FNA3D_Driver_OpenGL_glfuncs.h
++++ b/src/FNA3D_Driver_OpenGL_glfuncs.h
+@@ -45,6 +45,7 @@ GL_EXT(EXT_draw_buffers2)
+ GL_EXT(ARB_texture_multisample)
+ GL_EXT(KHR_debug)
+ GL_EXT(GREMEDY_string_marker)
++GL_EXT(OwnPrograms)
+ 
+ /* Basic entry points. If you don't have these, you're screwed. */
+ GL_PROC(BaseGL, void, glActiveTexture, (GLenum a))
+@@ -102,6 +103,31 @@ GL_PROC(CoreGL, const GLubyte*, glGetStringi, (GLenum a, GLuint b))
+ GL_PROC_EXT(ARB_draw_elements_base_vertex, OES, void, glDrawElementsInstancedBaseVertex, (GLenum a, GLsizei b, GLenum c, const GLvoid *d, GLsizei e, GLint f))
+ GL_PROC_EXT(ARB_draw_elements_base_vertex, OES, void, glDrawRangeElementsBaseVertex, (GLenum a, GLuint b, GLuint c, GLsizei d, GLenum e, const GLvoid *f, GLint g))
+ 
++/* Horizon port: programs beside those of MojoShader, see FNA3D_Driver_OpenGL_split.h */
++GL_PROC(OwnPrograms, void, glAttachShader, (GLuint a, GLuint b))
++GL_PROC(OwnPrograms, void, glBindAttribLocation, (GLuint a, GLuint b, const GLchar *c))
++GL_PROC(OwnPrograms, void, glCompileShader, (GLuint a))
++GL_PROC(OwnPrograms, GLuint, glCreateProgram, (void))
++GL_PROC(OwnPrograms, GLuint, glCreateShader, (GLenum a))
++GL_PROC(OwnPrograms, void, glDeleteProgram, (GLuint a))
++GL_PROC(OwnPrograms, void, glDeleteShader, (GLuint a))
++GL_PROC(OwnPrograms, void, glGetAttachedShaders, (GLuint a, GLsizei b, GLsizei *c, GLuint *d))
++GL_PROC(OwnPrograms, GLint, glGetAttribLocation, (GLuint a, const GLchar *b))
++GL_PROC(OwnPrograms, void, glGetProgramInfoLog, (GLuint a, GLsizei b, GLsizei *c, GLchar *d))
++GL_PROC(OwnPrograms, void, glGetProgramiv, (GLuint a, GLenum b, GLint *c))
++GL_PROC(OwnPrograms, void, glGetShaderInfoLog, (GLuint a, GLsizei b, GLsizei *c, GLchar *d))
++GL_PROC(OwnPrograms, void, glGetShaderiv, (GLuint a, GLenum b, GLint *c))
++GL_PROC(OwnPrograms, GLint, glGetUniformLocation, (GLuint a, const GLchar *b))
++GL_PROC(OwnPrograms, void, glLinkProgram, (GLuint a))
++GL_PROC(OwnPrograms, void, glShaderSource, (GLuint a, GLsizei b, const GLchar *const *c, const GLint *d))
++GL_PROC(OwnPrograms, void, glUniform1f, (GLint a, GLfloat b))
++GL_PROC(OwnPrograms, void, glUniform1i, (GLint a, GLint b))
++GL_PROC(OwnPrograms, void, glUniform1iv, (GLint a, GLsizei b, const GLint *c))
++GL_PROC(OwnPrograms, void, glUniform4f, (GLint a, GLfloat b, GLfloat c, GLfloat d, GLfloat e))
++GL_PROC(OwnPrograms, void, glUniform4fv, (GLint a, GLsizei b, const GLfloat *c))
++GL_PROC(OwnPrograms, void, glUniform4iv, (GLint a, GLsizei b, const GLint *c))
++GL_PROC(OwnPrograms, void, glUseProgram, (GLuint a))
++
+ /* These are in every desktop driver and _should_ be in every ES3 driver */
+ GL_PROC_EXT(3DTexture, OES, void, glTexImage3D, (GLenum a, GLint b, GLint c, GLsizei d, GLsizei e, GLsizei f, GLint g, GLenum h, GLenum i, const GLvoid *j))
+ GL_PROC_EXT(3DTexture, OES, void, glTexSubImage3D, (GLenum a, GLint b, GLint c, GLint d, GLint e, GLsizei f, GLsizei g, GLsizei h, GLenum i, GLenum j, const GLvoid *k))
+diff --git a/src/FNA3D_Driver_OpenGL_soft.h b/src/FNA3D_Driver_OpenGL_soft.h
+new file mode 100644
+index 0000000..fa8bb87
+--- /dev/null
++++ b/src/FNA3D_Driver_OpenGL_soft.h
+@@ -0,0 +1,634 @@
++/* Horizon port: targets that hold something soft are kept smaller than what the game asked for.
++ *
++ * Mods with light and fog fill several targets of the size of the screen for each picture: the light, enlarged from 320x180, a mask,
++ * the fog. All of it is soft, and a third or a quarter of the points says the same. The game still sees the size it asked for: the
++ * place of what is drawn is a part of the target, whatever its size, and what reads it goes from one point to the next in a straight line.
++ *
++ * - Only a target that a clear and the same few drawings fill, picture after picture, on whole surfaces: SOFT_SAME pictures in a row.
++ * - Then points spread over it are compared with what a smaller one would give, SOFT_LOOKS times, for a quarter, a third and a half.
++ *   As for the effects (FNA3D_Driver_OpenGL_split.h), 3 of 255 is the most, through its alpha when it is shown that way.
++ *   Fine grain computed by a formula has a looser rule, never something that was drawn from an image.
++ * - Anything else that is drawn into it makes it whole again before it is drawn. So does reading its data.
++ * - A smaller one is looked at too: an edge between two of its points means that something got sharp.
++ *
++ * FNA3D_WHOLE_TARGETS=1: as the game asked. FNA3D_SOFT=n: 1/n as soon as the drawings are the same, whatever it looks like, for the tests.
++ */
++
++#define SOFT_AREA (640 * 360)
++#define SOFT_SAME 6		/* Pictures in a row filled in the same way */
++#define SOFT_LOOKS 5		/* Looks at different points before a smaller one */
++#define SOFT_CHECK 8		/* Pictures between two looks at a smaller one */
++#define SOFT_AGAIN 600		/* Before looking again at one that is not soft */
++#define SOFT_W 320		/* Points of a look */
++#define SOFT_H 180
++#define SOFT_PRIMITIVES 16	/* Of one drawing: 8 sprites */
++
++/* How small, and the difference allowed. The last ones are for grain. */
++static const struct { int32_t scale; float most; } softSteps[] = {
++	{ 4, 3.0f / 255.0f }, { 3, 3.0f / 255.0f }, { 2, 3.0f / 255.0f },
++	{ 4, 16.0f / 255.0f }, { 3, 16.0f / 255.0f }, { 2, 16.0f / 255.0f }, { 2, 64.0f / 255.0f }
++};
++#define SOFT_STRICT 3
++#define SOFT_ALL 7
++
++static const char *softVertex =
++	"void main()\n{\n"
++	"\tgl_Position = vec4(gl_VertexID == 1 ? 3.0 : -1.0, gl_VertexID == 2 ? 3.0 : -1.0, 0.0, 1.0);\n}\n";
++
++static const char *softPixel =
++	"uniform sampler2D image;\n"
++	"uniform vec4 size;\n"		/* Of the target, and of the smaller one */
++	"uniform vec4 part;\n"		/* What is drawn of it: from, how much */
++	"uniform vec4 look;\n"		/* Where in each cell, the most, 1 when it is shown through its alpha */
++	"uniform float small;\n"	/* It is the smaller one already */
++	"out vec4 color;\n\n"
++	"vec4 At(vec2 at)\n{\n\treturn textureLod(image, (clamp(at, vec2(0.0), size.zw - 1.0) + 0.5) / size.zw, 0.0);\n}\n\n"
++	"void main()\n{\n"
++	"\tvec4 gap, seen;\n"
++	"\tvec2 cell = floor(gl_FragCoord.xy);\n"
++	"\tif (small > 0.0)\n\t{\n"
++	"\t\tvec4 here = textureLod(image, (cell + 0.5) / size.zw, 0.0);\n"
++	"\t\tgap = max(abs(At(cell - vec2(1.0, 0.0)) + At(cell + vec2(1.0, 0.0)) - 2.0 * here), abs(At(cell - vec2(0.0, 1.0)) + At(cell + vec2(0.0, 1.0)) - 2.0 * here));\n"
++	"\t\tseen = here;\n\t}\n"
++	"\telse\n\t{\n"
++	"\t\tvec2 spot = fract(look.xy + vec2(cell.y * 0.618, cell.x * 0.414));\n"
++	"\t\tvec2 at = (floor(part.xy + (cell + spot) / vec2(320.0, 180.0) * part.zw) + 0.5) / size.xy;\n"
++	"\t\tvec2 place = at * size.zw - 0.5, from = floor(place), way = place - from;\n"
++	"\t\tvec4 made = mix(mix(At(from), At(from + vec2(1.0, 0.0)), way.x), mix(At(from + vec2(0.0, 1.0)), At(from + vec2(1.0, 1.0)), way.x), way.y);\n"
++	"\t\tseen = textureLod(image, at, 0.0);\n"
++	"\t\tgap = abs(seen - made);\n"
++	"\t\tseen = max(seen, made);\n\t}\n"
++	"\tif (look.w > 0.0) gap.xyz *= seen.w;\n"
++	"\tif (all(lessThan(gap, vec4(look.z)))) discard;\n"
++	"\tcolor = vec4(1.0);\n}\n";
++
++static GLuint Soft_Shader(OpenGLRenderer *renderer, GLenum type, const char *text)
++{
++	const char *parts[2] = { renderer->useES3 ? "#version 300 es\nprecision highp float;\nprecision highp int;\n" : "#version 140\n", text };
++	const GLuint shader = renderer->glCreateShader(type);
++	GLint good = 0;
++	char log[256];
++	renderer->glShaderSource(shader, 2, parts, NULL);
++	renderer->glCompileShader(shader);
++	renderer->glGetShaderiv(shader, GL_COMPILE_STATUS, &good);
++	if (!good)
++	{
++		renderer->glGetShaderInfoLog(shader, sizeof(log), NULL, log);
++		FNA3D_LogWarn("Targets stay whole: %s", log);
++	}
++	return shader;
++}
++
++static uint8_t Soft_Build(OpenGLRenderer *renderer)
++{
++	const GLuint vertex = Soft_Shader(renderer, GL_VERTEX_SHADER, softVertex), pixel = Soft_Shader(renderer, GL_FRAGMENT_SHADER, softPixel);
++	GLint good = 0;
++	renderer->soft.program = renderer->glCreateProgram();
++	renderer->glAttachShader(renderer->soft.program, vertex);
++	renderer->glAttachShader(renderer->soft.program, pixel);
++	renderer->glLinkProgram(renderer->soft.program);
++	renderer->glGetProgramiv(renderer->soft.program, GL_LINK_STATUS, &good);
++	renderer->glDeleteShader(vertex);
++	renderer->glDeleteShader(pixel);
++	if (!good)
++	{
++		renderer->soft.enabled = 0;
++		return 0;
++	}
++	renderer->soft.size = renderer->glGetUniformLocation(renderer->soft.program, "size");
++	renderer->soft.part = renderer->glGetUniformLocation(renderer->soft.program, "part");
++	renderer->soft.look = renderer->glGetUniformLocation(renderer->soft.program, "look");
++	renderer->soft.small = renderer->glGetUniformLocation(renderer->soft.program, "small");
++	renderer->glUseProgram(renderer->soft.program);
++	renderer->glUniform1i(renderer->glGetUniformLocation(renderer->soft.program, "image"), SPLIT_UNIT);
++
++	/* Nothing is ever drawn into this picture. */
++	renderer->glGenTextures(1, &renderer->soft.picture);
++	renderer->glActiveTexture(GL_TEXTURE0 + SPLIT_UNIT);
++	renderer->glBindTexture(GL_TEXTURE_2D, renderer->soft.picture);
++	renderer->glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1024, 1024, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
++	renderer->glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
++	renderer->glActiveTexture(GL_TEXTURE0);
++	renderer->glGenFramebuffers(1, &renderer->soft.framebuffer);
++	BindDrawFramebuffer(renderer, renderer->soft.framebuffer);
++	renderer->glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, renderer->soft.picture, 0);
++	return 1;
++}
++
++/* All that it touches, in points of the smaller one */
++static inline void Soft_Reduce(int32_t *from, int32_t *size, int32_t small, int32_t whole)
++{
++	const int32_t end = (int32_t) (((int64_t) (*from + *size) * small + whole - 1) / whole);
++	*from = (int32_t) ((int64_t) *from * small / whole);
++	*size = end - *from;
++}
++
++/* What GL is given for what the game asked. */
++static FNA3D_Viewport Soft_Viewport(const OpenGLRenderer *renderer)
++{
++	FNA3D_Viewport vp = renderer->soft.viewport;
++	const OpenGLTexture *tex = renderer->soft.target;
++	if (tex != NULL && tex->soft->small)
++	{
++		Soft_Reduce(&vp.x, &vp.w, tex->soft->w, tex->twod.width);
++		Soft_Reduce(&vp.y, &vp.h, tex->soft->h, tex->twod.height);
++	}
++	return vp;
++}
++
++static FNA3D_Rect Soft_Scissor(const OpenGLRenderer *renderer)
++{
++	FNA3D_Rect sr = renderer->soft.scissor;
++	const OpenGLTexture *tex = renderer->soft.target;
++	if (tex != NULL && tex->soft->small)
++	{
++		Soft_Reduce(&sr.x, &sr.w, tex->soft->w, tex->twod.width);
++		Soft_Reduce(&sr.y, &sr.h, tex->soft->h, tex->twod.height);
++	}
++	return sr;
++}
++
++static void Soft_Place(OpenGLRenderer *renderer)
++{
++	const FNA3D_Viewport vp = Soft_Viewport(renderer);
++	const FNA3D_Rect sr = Soft_Scissor(renderer);
++	if (vp.x != renderer->viewport.x || vp.y != renderer->viewport.y || vp.w != renderer->viewport.w || vp.h != renderer->viewport.h)
++	{
++		renderer->viewport.x = vp.x;
++		renderer->viewport.y = vp.y;
++		renderer->viewport.w = vp.w;
++		renderer->viewport.h = vp.h;
++		renderer->glViewport(vp.x, vp.y, vp.w, vp.h);
++	}
++	if (SDL_memcmp(&sr, &renderer->scissorRect, sizeof(sr)) != 0)
++	{
++		renderer->scissorRect = sr;
++		renderer->glScissor(sr.x, sr.y, sr.w, sr.h);
++	}
++}
++
++/* The one that was not used becomes the texture, and the other way round. Its content does not follow. */
++static void Soft_Swap(OpenGLRenderer *renderer, OpenGLTexture *tex)
++{
++	SoftTarget *soft = tex->soft;
++	const SoftTexture was = { tex->handle, tex->wrapS, tex->wrapT, tex->wrapR, tex->filter, tex->anisotropy, tex->maxMipmapLevel, tex->lodBias, tex->readsOpaque };
++	int32_t i;
++	tex->handle = soft->other.handle;
++	tex->wrapS = soft->other.wrapS;
++	tex->wrapT = soft->other.wrapT;
++	tex->wrapR = soft->other.wrapR;
++	tex->filter = soft->other.filter;
++	tex->anisotropy = soft->other.anisotropy;
++	tex->maxMipmapLevel = soft->other.maxMipmapLevel;
++	tex->lodBias = soft->other.lodBias;
++	tex->readsOpaque = soft->other.readsOpaque;
++	soft->other = was;
++	soft->small = !soft->small;
++	for (i = 0; i < renderer->numTextureSlots + renderer->numVertexTextureSlots; i += 1) if (renderer->textures[i] == tex)
++	{
++		renderer->glActiveTexture(GL_TEXTURE0 + i);
++		renderer->glBindTexture(GL_TEXTURE_2D, tex->handle);
++		renderer->glActiveTexture(GL_TEXTURE0);
++	}
++	if (renderer->soft.target == tex)
++	{
++		renderer->glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex->handle, 0);
++		renderer->attachments[0] = renderer->currentAttachments[0] = tex->handle;
++		Soft_Place(renderer);
++	}
++}
++
++/* From the smaller one to the whole one, with its content. */
++static void Soft_Whole(OpenGLRenderer *renderer, OpenGLTexture *tex, const char *why)
++{
++	SoftTarget *soft = tex->soft;
++	const GLuint prevRead = renderer->currentReadFramebuffer, prevDraw = renderer->currentDrawFramebuffer;
++	if (soft == NULL)
++	{
++		return;
++	}
++	soft->want = 1;
++	soft->same = 0;
++	soft->looks = 0;
++	soft->asked = 0;
++	if (!soft->small)
++	{
++		return;
++	}
++	soft->patience = SDL_min(soft->patience * 2, SOFT_AGAIN);
++	Soft_Swap(renderer, tex);
++	FNA3D_LogInfo("Target of %dx%d: whole again, %s", tex->twod.width, tex->twod.height, why);
++	if (renderer->scissorTestEnable) renderer->glDisable(GL_SCISSOR_TEST);
++	BindReadFramebuffer(renderer, renderer->resolveFramebufferRead);
++	renderer->glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, soft->other.handle, 0);
++	BindDrawFramebuffer(renderer, renderer->resolveFramebufferDraw);
++	renderer->glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex->handle, 0);
++	renderer->glBlitFramebuffer(0, 0, soft->w, soft->h, 0, 0, tex->twod.width, tex->twod.height, GL_COLOR_BUFFER_BIT, GL_LINEAR);
++	renderer->glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0);
++	renderer->glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0);
++	BindReadFramebuffer(renderer, prevRead);
++	BindDrawFramebuffer(renderer, prevDraw);
++	if (renderer->scissorTestEnable) renderer->glEnable(GL_SCISSOR_TEST);
++}
++
++static void Soft_Never(OpenGLRenderer *renderer, OpenGLTexture *tex, const char *why)
++{
++	Soft_Whole(renderer, tex, why);
++	if (tex->soft != NULL)
++	{
++		tex->soft->never = 1;
++	}
++}
++
++/* A new content starts: the only moment when the size changes without a copy. */
++static void Soft_Make(OpenGLRenderer *renderer, OpenGLTexture *tex, int32_t scale)
++{
++	SoftTarget *soft = tex->soft;
++	if (soft->small && soft->scale == scale)
++	{
++		return;
++	}
++	if (soft->small)
++	{
++		Soft_Swap(renderer, tex);
++	}
++	if (scale == 1)
++	{
++		return;
++	}
++	if (soft->scale != scale)
++	{
++		if (soft->other.handle == 0) renderer->glGenTextures(1, &soft->other.handle);
++		soft->w = (tex->twod.width + scale - 1) / scale;
++		soft->h = (tex->twod.height + scale - 1) / scale;
++		renderer->glActiveTexture(GL_TEXTURE0 + SPLIT_UNIT);
++		renderer->glBindTexture(GL_TEXTURE_2D, soft->other.handle);
++		renderer->glTexImage2D(
++			GL_TEXTURE_2D, 0, XNAToGL_TextureInternalFormat[tex->format], soft->w, soft->h, 0,
++			XNAToGL_TextureFormat[tex->format], XNAToGL_TextureDataType[tex->format], NULL
++		);
++		renderer->glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
++		renderer->glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
++		renderer->glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
++		renderer->glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
++		renderer->glActiveTexture(GL_TEXTURE0);
++		soft->other.wrapS = soft->other.wrapT = FNA3D_TEXTUREADDRESSMODE_CLAMP;
++		soft->other.wrapR = tex->wrapR;
++		soft->other.filter = FNA3D_TEXTUREFILTER_LINEAR;
++		soft->other.anisotropy = tex->anisotropy;
++		soft->other.maxMipmapLevel = 0;
++		soft->other.lodBias = 0.0f;
++		soft->other.readsOpaque = 0;
++		soft->scale = scale;
++	}
++	Soft_Swap(renderer, tex);
++	renderer->soft.made += 1;
++	FNA3D_LogInfo("Target of %dx%d: 1/%d%s", tex->twod.width, tex->twod.height, scale, soft->step >= SOFT_STRICT ? ", loosely" : "");
++}
++
++/* A clear: what was there is complete, and nothing of it is left. */
++static void Soft_Clear(OpenGLRenderer *renderer)
++{
++	OpenGLTexture *tex = renderer->soft.target;
++	SoftTarget *soft;
++	if (tex == NULL)
++	{
++		return;
++	}
++	soft = tex->soft;
++	if (soft->count > 0 || soft->broken)
++	{
++		if (!soft->broken && soft->count == soft->known && SDL_memcmp(soft->now, soft->usual, soft->count * sizeof(uint32_t)) == 0)
++		{
++			soft->same += 1;
++		}
++		else
++		{
++			soft->known = soft->broken ? 0 : soft->count;
++			SDL_memcpy(soft->usual, soft->now, soft->known * sizeof(uint32_t));
++			soft->same = 0;
++			soft->looks = 0;
++			soft->want = 1;
++			soft->asked = 0;
++			soft->next = 0;
++			soft->step = 0;
++		}
++	}
++	soft->count = 0;
++	soft->broken = 0;
++	if (renderer->soft.forced > 0) soft->want = soft->same >= soft->patience ? renderer->soft.forced : 1;
++	Soft_Make(renderer, tex, soft->want);
++}
++
++/* Side by side, or nobody knows: the smaller one ends at its edge. */
++static uint8_t Soft_Repeats(const OpenGLRenderer *renderer, const FNA3D_SamplerState *reads)
++{
++	const SplitCorner *c = renderer->split.corners;
++	int32_t i;
++	if (reads->addressU == FNA3D_TEXTUREADDRESSMODE_CLAMP && reads->addressV == FNA3D_TEXTUREADDRESSMODE_CLAMP)
++	{
++		return 0;
++	}
++	if (renderer->split.cornersBuffer == 0)
++	{
++		return 1;
++	}
++	for (i = 0; i < 4; i += 1) if (!(c[i].u > -0.01f && c[i].u < 1.01f && c[i].v > -0.01f && c[i].v < 1.01f)) return 1;
++	return 0;
++}
++
++/* Whatever is drawn, before it is. */
++static void Soft_Draw(OpenGLRenderer *renderer, int32_t primitives, const OpenGLTexture *image)
++{
++	OpenGLTexture *tex = renderer->soft.target;
++	SoftTarget *soft;
++	MOJOSHADER_glShader *vs, *ps;
++	const MOJOSHADER_parseData *data;
++	const FNA3D_Viewport *vp = &renderer->soft.viewport;
++	SplitEffect *effect;
++	uint32_t hash;
++	uint8_t good;
++	int32_t i;
++
++	if (image->soft != NULL && image->soft->small && Soft_Repeats(renderer, &image->soft->reads))
++	{
++		const FNA3D_SamplerState reads = image->soft->reads;
++		Soft_Never(renderer, (OpenGLTexture*) image, "it is repeated");
++		OPENGL_VerifySampler((FNA3D_Renderer*) renderer, 0, (FNA3D_Texture*) image, (FNA3D_SamplerState*) &reads);
++	}
++	if (tex == NULL)
++	{
++		return;
++	}
++	soft = tex->soft;
++	if (soft->never || (soft->broken && !soft->small))
++	{
++		soft->broken = 1;
++		return;
++	}
++
++	MOJOSHADER_glGetBoundShaders(&vs, &ps);
++	good = (
++		primitives <= SOFT_PRIMITIVES &&
++		soft->count < SOFT_STEPS &&
++		vs != NULL && ps != NULL &&
++		vp->x == 0 && vp->y == 0 && vp->w == tex->twod.width && vp->h == tex->twod.height &&
++		renderer->fillMode == FNA3D_FILLMODE_SOLID &&
++		renderer->colorWriteEnable == FNA3D_COLORWRITECHANNELS_ALL
++	);
++	hash = 2166136261u;
++	#define SOFT_ADD(value) hash = (hash ^ (uint32_t) (value)) * 16777619u
++	if (good)
++	{
++		data = MOJOSHADER_glGetShaderParseData(ps);
++		SOFT_ADD((size_t) ps >> 4);
++		SOFT_ADD(primitives);
++		SOFT_ADD(renderer->alphaBlendEnable ? renderer->srcBlend * 64 + renderer->dstBlend + 1 : 0);
++		SOFT_ADD(renderer->scissorTestEnable ? renderer->soft.scissor.x * 7919 + renderer->soft.scissor.y : -1);
++		SOFT_ADD(renderer->scissorTestEnable ? renderer->soft.scissor.w * 7919 + renderer->soft.scissor.h : -1);
++		for (i = 0; i < data->sampler_count; i += 1)
++		{
++			const OpenGLTexture *read = data->samplers[i].index == 0 ? image : renderer->textures[data->samplers[i].index];
++			/* The textures of the targets change places: what they are says enough. */
++			if (read->drawn) SOFT_ADD(read->twod.width * 7919 + read->twod.height);
++			else SOFT_ADD(((size_t) read >> 4) + read->changes * 7919);
++			SOFT_ADD(read->soft != NULL ? read->soft->reads.filter : read->filter);
++		}
++		/* A program that asks where it is on the screen would get another answer. */
++		for (i = 0; i < data->attribute_count; i += 1) good &= data->attributes[i].usage != MOJOSHADER_USAGE_POSITION && data->attributes[i].usage != MOJOSHADER_USAGE_UNKNOWN;
++	}
++	#undef SOFT_ADD
++	if (soft->small && (!good || soft->count >= soft->known || soft->usual[soft->count] != hash))
++	{
++		Soft_Whole(renderer, tex, good ? "another drawing" : "a drawing that needs it");
++	}
++	if (!good)
++	{
++		soft->broken = 1;
++		return;
++	}
++	if (soft->count == 0) soft->formula = 1;
++	effect = Split_Find(renderer);
++	if (effect == NULL || !effect->usable) soft->formula = 0;
++	if (renderer->scissorTestEnable) soft->part = renderer->soft.scissor;
++	else { soft->part.x = soft->part.y = 0; soft->part.w = tex->twod.width; soft->part.h = tex->twod.height; }
++	soft->now[soft->count] = hash;
++	soft->count += 1;
++}
++
++static void Soft_Look(OpenGLRenderer *renderer, OpenGLTexture *tex, int32_t scale, float most)
++{
++	SoftTarget *soft = tex->soft;
++	const FNA3D_Viewport *vp = &renderer->viewport;
++	const GLuint prevDraw = renderer->currentDrawFramebuffer;
++	const uint32_t recent = renderer->split.picture - 4, turn = soft->turns++;
++	const float w = (float) tex->twod.width, h = (float) tex->twod.height;
++	const float sw = (float) (soft->small ? soft->w : (tex->twod.width + scale - 1) / scale), sh = (float) (soft->small ? soft->h : (tex->twod.height + scale - 1) / scale);
++	const float edge = (float) scale;
++	MOJOSHADER_glShader *vs, *ps;
++	const uint8_t masked = renderer->colorWriteEnable != FNA3D_COLORWRITECHANNELS_ALL;
++
++	MOJOSHADER_glGetBoundShaders(&vs, &ps);
++	if (renderer->soft.program == 0 && !Soft_Build(renderer))
++	{
++		return;
++	}
++	if (soft->query == 0) renderer->glGenQueries(1, &soft->query);
++	BindDrawFramebuffer(renderer, renderer->soft.framebuffer);
++	renderer->glUseProgram(renderer->soft.program);
++	renderer->glUniform4f(renderer->soft.size, w, h, sw, sh);
++	/* The edges of what is drawn are not looked at: nothing is beyond them. */
++	renderer->glUniform4f(renderer->soft.part, soft->part.x + edge, soft->part.y + edge, soft->part.w - 2.0f * edge, soft->part.h - 2.0f * edge);
++	renderer->glUniform4f(
++		renderer->soft.look, SDL_fmodf(turn * 0.7549f, 1.0f), SDL_fmodf(turn * 0.5698f, 1.0f), most,
++		tex->throughAlpha >= recent && tex->asItIs < recent ? 1.0f : 0.0f
++	);
++	renderer->glUniform1f(renderer->soft.small, soft->small ? 1.0f : 0.0f);
++	renderer->glActiveTexture(GL_TEXTURE0 + SPLIT_UNIT);
++	renderer->glBindTexture(GL_TEXTURE_2D, tex->handle);
++	if (tex->filter != FNA3D_TEXTUREFILTER_LINEAR)
++	{
++		tex->filter = FNA3D_TEXTUREFILTER_LINEAR;
++		renderer->glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
++		renderer->glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
++	}
++	renderer->glActiveTexture(GL_TEXTURE0);
++	if (renderer->alphaBlendEnable) renderer->glDisable(GL_BLEND);
++	if (renderer->zEnable) renderer->glDisable(GL_DEPTH_TEST);
++	if (renderer->stencilEnable) renderer->glDisable(GL_STENCIL_TEST);
++	if (renderer->cullFrontFace != FNA3D_CULLMODE_NONE) renderer->glDisable(GL_CULL_FACE);
++	if (masked) renderer->glColorMask(1, 1, 1, 1);
++	if (soft->small)
++	{
++		/* Every point of it, but not its edges */
++		const int32_t x = (int32_t) (soft->part.x * sw / w) + 1, y = (int32_t) (soft->part.y * sh / h) + 1;
++		renderer->glViewport(0, 0, soft->w, soft->h);
++		if (!renderer->scissorTestEnable) renderer->glEnable(GL_SCISSOR_TEST);
++		renderer->glScissor(x, y, SDL_max((int32_t) (soft->part.w * sw / w) - 2, 1), SDL_max((int32_t) (soft->part.h * sh / h) - 2, 1));
++	}
++	else
++	{
++		renderer->glViewport(0, 0, SOFT_W, SOFT_H);
++		if (renderer->scissorTestEnable) renderer->glDisable(GL_SCISSOR_TEST);
++	}
++	renderer->glBeginQuery(GL_ANY_SAMPLES_PASSED, soft->query);
++	renderer->glDrawArrays(GL_TRIANGLES, 0, 3);
++	renderer->glEndQuery(GL_ANY_SAMPLES_PASSED);
++	Split_Asked(renderer, soft->query);
++	if (soft->small) renderer->glScissor(renderer->scissorRect.x, renderer->scissorRect.y, renderer->scissorRect.w, renderer->scissorRect.h);
++	if ((soft->small != 0) != (renderer->scissorTestEnable != 0))
++	{
++		if (renderer->scissorTestEnable) renderer->glEnable(GL_SCISSOR_TEST);
++		else renderer->glDisable(GL_SCISSOR_TEST);
++	}
++	if (renderer->alphaBlendEnable) renderer->glEnable(GL_BLEND);
++	if (renderer->zEnable) renderer->glEnable(GL_DEPTH_TEST);
++	if (renderer->stencilEnable) renderer->glEnable(GL_STENCIL_TEST);
++	if (renderer->cullFrontFace != FNA3D_CULLMODE_NONE) renderer->glEnable(GL_CULL_FACE);
++	if (masked)
++	{
++		renderer->glColorMask(
++			(renderer->colorWriteEnable & FNA3D_COLORWRITECHANNELS_RED) != 0,
++			(renderer->colorWriteEnable & FNA3D_COLORWRITECHANNELS_GREEN) != 0,
++			(renderer->colorWriteEnable & FNA3D_COLORWRITECHANNELS_BLUE) != 0,
++			(renderer->colorWriteEnable & FNA3D_COLORWRITECHANNELS_ALPHA) != 0
++		);
++	}
++	renderer->glViewport(vp->x, vp->y, vp->w, vp->h);
++	/* MojoShader does not know that its program was put aside. */
++	MOJOSHADER_glBindShaders(NULL, NULL);
++	MOJOSHADER_glBindShaders(vs, ps);
++	BindDrawFramebuffer(renderer, prevDraw);
++	soft->asked = renderer->split.picture;
++	soft->askedSmall = soft->small;
++}
++
++/* The target is not drawn into any more, for now. */
++static void Soft_Leave(OpenGLRenderer *renderer)
++{
++	OpenGLTexture *tex = renderer->soft.target;
++	SoftTarget *soft;
++	const uint32_t picture = renderer->split.picture;
++	renderer->soft.target = NULL;
++	if (tex == NULL || renderer->soft.forced > 0 || renderer->split.querying)
++	{
++		return;
++	}
++	soft = tex->soft;
++	if (soft->asked != 0 && soft->asked + 3 <= picture)
++	{
++		const uint8_t seen = Split_Heard(renderer, soft->query);
++		soft->asked = 0;
++		if (soft->askedSmall)
++		{
++			if (seen && soft->small)
++			{
++				/* It takes its size back with the next clear. */
++				FNA3D_LogInfo("Target of %dx%d: something sharp in it", tex->twod.width, tex->twod.height);
++				soft->want = 1;
++				soft->step = 0;
++				soft->looks = 0;
++				soft->next = picture + SOFT_AGAIN / 2;
++			}
++		}
++		else if (seen)
++		{
++			soft->looks = 0;
++			soft->step += 1;
++			if (soft->step >= (soft->formula ? SOFT_ALL : SOFT_STRICT))
++			{
++				soft->step = 0;
++				soft->next = picture + SOFT_AGAIN;
++			}
++		}
++		else
++		{
++			soft->looks += 1;
++			if (soft->looks >= SOFT_LOOKS)
++			{
++				soft->want = softSteps[soft->step].scale;
++				soft->looks = 0;
++			}
++		}
++	}
++	if (	soft->asked != 0 ||
++		soft->broken ||
++		soft->never ||
++		soft->count == 0 ||
++		soft->count != soft->known ||
++		soft->same < soft->patience ||
++		soft->next > picture	)
++	{
++		return;
++	}
++	if (!soft->small && soft->want == 1)
++	{
++		Soft_Look(renderer, tex, softSteps[soft->step].scale, softSteps[soft->step].most);
++	}
++	else if (soft->small && soft->want != 1 && soft->step <= SOFT_STRICT + 2)
++	{
++		/* Eight times the difference in a straight line between two points is what makes a bend between three. */
++		Soft_Look(renderer, tex, soft->scale, SDL_min(softSteps[soft->step].most * 8.0f, 0.5f));
++		soft->next = picture + SOFT_CHECK;
++	}
++}
++
++static void Soft_Enter(OpenGLRenderer *renderer, const FNA3D_RenderTargetBinding *bindings, int32_t count, uint8_t depth)
++{
++	int32_t i;
++	for (i = 0; i < count; i += 1) if (bindings[i].colorBuffer == NULL)
++	{
++		OpenGLTexture *tex = (OpenGLTexture*) bindings[i].texture;
++		const uint8_t good = (
++			renderer->soft.enabled &&
++			count == 1 &&
++			!depth &&
++			bindings[i].type == FNA3D_RENDERTARGET_TYPE_2D &&
++			tex->format == FNA3D_SURFACEFORMAT_COLOR &&
++			!tex->hasMipmaps &&
++			!tex->external &&
++			tex->twod.width * tex->twod.height >= SOFT_AREA
++		);
++		tex->drawn = 1;
++		if (!good)
++		{
++			Soft_Whole(renderer, tex, "bound with others");
++			continue;
++		}
++		if (tex->soft == NULL)
++		{
++			tex->soft = (SoftTarget*) SDL_calloc(1, sizeof(SoftTarget));
++			if (tex->soft == NULL) continue;
++			tex->soft->want = 1;
++			tex->soft->patience = SOFT_SAME;
++			tex->cut = 1;
++		}
++		renderer->soft.target = tex;
++	}
++}
++
++static void Soft_Forget(OpenGLRenderer *renderer, OpenGLTexture *tex)
++{
++	int32_t i;
++	if (tex->soft == NULL)
++	{
++		return;
++	}
++	if (renderer->soft.target == tex) renderer->soft.target = NULL;
++	for (i = 0; i < renderer->numAttachments; i += 1)
++	{
++		if (tex->soft->other.handle != 0 && renderer->currentAttachments[i] == tex->soft->other.handle) renderer->currentAttachments[i] = UINT32_MAX;
++	}
++	if (tex->soft->other.handle != 0) renderer->glDeleteTextures(1, &tex->soft->other.handle);
++	Split_Unasked(renderer, &tex->soft->query);
++	SDL_free(tex->soft);
++	tex->soft = NULL;
++}
++
++static void Soft_Destroy(OpenGLRenderer *renderer)
++{
++	if (renderer->soft.made > 0) FNA3D_LogInfo("Targets held smaller: %u times", renderer->soft.made);
++	if (renderer->soft.program != 0) renderer->glDeleteProgram(renderer->soft.program);
++	if (renderer->soft.framebuffer != 0) renderer->glDeleteFramebuffers(1, &renderer->soft.framebuffer);
++	if (renderer->soft.picture != 0) renderer->glDeleteTextures(1, &renderer->soft.picture);
++}
+diff --git a/src/FNA3D_Driver_OpenGL_split.h b/src/FNA3D_Driver_OpenGL_split.h
+new file mode 100644
+index 0000000..b5c8bc5
+--- /dev/null
++++ b/src/FNA3D_Driver_OpenGL_split.h
+@@ -0,0 +1,1430 @@
++/* Horizon port: draws the long formulas of an effect in a smaller picture, see FNA3D_SplitShader.h.
++ * Included by FNA3D_Driver_OpenGL.c.
++ *
++ * How much smaller is chosen by looking: the same formula is computed at some places both ways, and the
++ * largest reduction that nobody can see is kept. It is looked at again from time to time while the effect is drawn.
++ *
++ * Fog is often drawn into a target of its own, then shown through its alpha of 0.15: a color that is wrong by 10 there
++ * is wrong by 1.5 on the screen. Whether a target is shown that way is known from the pictures before.
++ *
++ * What moves is drawn in advance: a small picture for now, another one for up to 8 pictures later, and those between are a mix of
++ * the two. The settings of the effect say how far between them it is, and whether it still goes where it was expected. How far apart
++ * they may be is looked at in the same way, and several fogs over each other are not drawn in the same picture.
++ *
++ * FNA3D_SPLIT_REUSE=0: a new one each time. 2: 8 pictures apart and not mixed, whatever it looks like, for the tests.
++ * FNA3D_WHOLE_EFFECTS=1: everything for every pixel. FNA3D_SPLIT_SCALE=n: always this reduction, for the tests
++ * (0: nothing in the small picture, so that the second program does all the work; -2: chosen in the first picture, for every effect;
++ * -3: chosen as usual, for every effect, as large as the largest screen).
++ */
++
++#define SPLIT_UNIT 24		/* A texture unit that FNA never uses */
++#define SPLIT_EMPTY 60000.0f	/* Where the small picture holds nothing */
++#define SPLIT_WORTH 96.0e6	/* Operations for all the pixels, about 1.5 ms on the console */
++#define SPLIT_AGAIN 30		/* Pictures without it, or since the last choice */
++#define SPLIT_LOOK 16		/* Pictures between two looks */
++#define SPLIT_HIGHER 120	/* Before trying again a level that was seen */
++#define SPLIT_GAP 250		/* Milliseconds without it: somewhere else */
++#define SPLIT_TURNS 8		/* Pictures between two small ones, at most */
++#define SPLIT_GROW 600		/* Before trying again more turns than what was seen */
++#define SPLIT_WORTH_KEEPING 30.0e6
++#define SPLIT_MOVES 8		/* What changes more often than that is an animation */
++
++/* In steps of the 255 of a color */
++static const float splitSeen = 3.0f / 255.0f, splitLoose = 16.0f / 255.0f, splitHalf = 64.0f / 255.0f;
++static const int32_t splitScales[] = { 1, 2, 3, 4, 6, 8 };
++
++typedef struct SplitDraw
++{
++	GLenum mode, type;
++	int32_t start, count, base, first, last;
++	const void *indices;
++	uint8_t indexed;
++} SplitDraw;
++
++/* Whatever is drawn: how the image is shown. */
++static inline void Split_Note(OpenGLRenderer *renderer)
++{
++	OpenGLTexture *texture = renderer->textures[0];
++	MOJOSHADER_glShader *vertex, *pixel;
++	const MOJOSHADER_parseData *data;
++	int32_t i;
++
++	if (!texture->cut)
++	{
++		return;
++	}
++	/* An image stays bound after its last use: only a shader that reads it counts. */
++	MOJOSHADER_glGetBoundShaders(&vertex, &pixel);
++	data = pixel != NULL ? MOJOSHADER_glGetShaderParseData(pixel) : NULL;
++	for (i = 0; data != NULL && i < data->sampler_count; i += 1) if (data->samplers[i].index == 0)
++	{
++		if (renderer->alphaBlendEnable && renderer->srcBlend == FNA3D_BLEND_SOURCEALPHA)
++		{
++			texture->throughAlpha = renderer->split.picture;
++		}
++		else
++		{
++			texture->asItIs = renderer->split.picture;
++		}
++		return;
++	}
++}
++
++static void Split_Issue(OpenGLRenderer *renderer, const SplitDraw *draw)
++{
++	if (!draw->indexed)
++	{
++		renderer->glDrawArrays(draw->mode, draw->start, draw->count);
++	}
++	else if (renderer->supports_ARB_draw_elements_base_vertex)
++	{
++		renderer->glDrawRangeElementsBaseVertex(draw->mode, draw->first, draw->last, draw->count, draw->type, draw->indices, draw->base);
++	}
++	else
++	{
++		renderer->glDrawRangeElements(draw->mode, draw->first, draw->last, draw->count, draw->type, draw->indices);
++	}
++}
++
++static uint8_t Split_Build(OpenGLRenderer *renderer, SplitEffect *effect, SplitProgram *program, const char *source)
++{
++	static const char *arrays[2][3] = {
++		{ "vs_uniforms_vec4", "vs_uniforms_ivec4", "vs_uniforms_bool" },
++		{ "ps_uniforms_vec4", "ps_uniforms_ivec4", "ps_uniforms_bool" }
++	};
++	const MOJOSHADER_parseData *vs = MOJOSHADER_glGetShaderParseData((MOJOSHADER_glShader*) effect->vs);
++	const MOJOSHADER_parseData *ps = MOJOSHADER_glGetShaderParseData((MOJOSHADER_glShader*) effect->ps);
++	GLuint shader, attached[4];
++	GLsizei count = 0;
++	GLint good = 0, place;
++	int32_t i, j;
++	char log[512];
++
++	shader = renderer->glCreateShader(GL_FRAGMENT_SHADER);
++	renderer->glShaderSource(shader, 1, &source, NULL);
++	renderer->glCompileShader(shader);
++	renderer->glGetShaderiv(shader, GL_COMPILE_STATUS, &good);
++	if (!good)
++	{
++		renderer->glGetShaderInfoLog(shader, sizeof(log), NULL, log);
++		FNA3D_LogWarn("Effect drawn whole: %s", log);
++		renderer->glDeleteShader(shader);
++		return 0;
++	}
++
++	program->handle = renderer->glCreateProgram();
++	renderer->glAttachShader(program->handle, shader);
++	renderer->glDeleteShader(shader); /* Once the program goes */
++	renderer->glGetAttachedShaders(effect->whole, 4, &count, attached);
++	for (i = 0; i < count; i += 1)
++	{
++		renderer->glGetShaderiv(attached[i], GL_SHADER_TYPE, &place);
++		if (place == GL_VERTEX_SHADER)
++		{
++			renderer->glAttachShader(program->handle, attached[i]);
++		}
++	}
++	for (i = 0; i < vs->attribute_count; i += 1)
++	{
++		place = renderer->glGetAttribLocation(effect->whole, vs->attributes[i].name);
++		if (place >= 0)
++		{
++			renderer->glBindAttribLocation(program->handle, place, vs->attributes[i].name);
++		}
++	}
++	renderer->glLinkProgram(program->handle);
++	renderer->glGetProgramiv(program->handle, GL_LINK_STATUS, &good);
++	if (!good)
++	{
++		renderer->glGetProgramInfoLog(program->handle, sizeof(log), NULL, log);
++		FNA3D_LogWarn("Effect drawn whole: %s", log);
++		return 0;
++	}
++
++	for (i = 0; i < 2; i += 1) for (j = 0; j < 3; j += 1)
++	{
++		program->constants[i][j] = renderer->glGetUniformLocation(program->handle, arrays[i][j]);
++	}
++	program->flip = renderer->glGetUniformLocation(program->handle, "vpFlip");
++	program->view = renderer->glGetUniformLocation(program->handle, "ps_view");
++	program->look = renderer->glGetUniformLocation(program->handle, "ps_look");
++	program->many = renderer->glGetUniformLocation(program->handle, "ps_many");
++	program->loose = renderer->glGetUniformLocation(program->handle, "ps_loose");
++	program->turn = renderer->glGetUniformLocation(program->handle, "ps_turn");
++	program->stride = renderer->glGetUniformLocation(program->handle, "ps_stride");
++	renderer->glUseProgram(program->handle);
++	for (i = 0; i < ps->sampler_count; i += 1)
++	{
++		place = renderer->glGetUniformLocation(program->handle, ps->samplers[i].name);
++		if (place >= 0)
++		{
++			renderer->glUniform1i(place, ps->samplers[i].index);
++		}
++	}
++	place = renderer->glGetUniformLocation(program->handle, "ps_small");
++	if (place >= 0)
++	{
++		renderer->glUniform1i(place, SPLIT_UNIT);
++	}
++	place = renderer->glGetUniformLocation(program->handle, "ps_later");
++	if (place >= 0)
++	{
++		renderer->glUniform1i(place, SPLIT_UNIT + 1);
++	}
++	renderer->glUseProgram(effect->whole);
++	return 1;
++}
++
++/* A driver with a thread of its own finishes all it was given before it answers. So the answers are taken when a picture begins:
++ * it had the time of the whole update to finish the one before. */
++static SplitAnswer* Split_Answer(OpenGLRenderer *renderer, GLuint query)
++{
++	int32_t i;
++	for (i = 0; i < SPLIT_ANSWERS; i += 1) if (renderer->split.answers[i].query == query) return &renderer->split.answers[i];
++	return NULL;
++}
++
++static void Split_Asked(OpenGLRenderer *renderer, GLuint query)
++{
++	SplitAnswer *answer = Split_Answer(renderer, query);
++	if (answer == NULL) answer = Split_Answer(renderer, 0);
++	if (answer != NULL)
++	{
++		answer->query = query;
++		answer->asked = renderer->split.picture;
++		answer->known = 0;
++	}
++}
++
++static void Split_Listen(OpenGLRenderer *renderer)
++{
++	GLuint seen;
++	int32_t i;
++	if (renderer->split.listened == renderer->split.picture)
++	{
++		return;
++	}
++	renderer->split.listened = renderer->split.picture;
++	for (i = 0; i < SPLIT_ANSWERS; i += 1)
++	{
++		SplitAnswer *answer = &renderer->split.answers[i];
++		if (answer->query != 0 && !answer->known && answer->asked + 3 <= renderer->split.picture)
++		{
++			seen = 1;
++			renderer->glGetQueryObjectuiv(answer->query, GL_QUERY_RESULT, &seen);
++			answer->seen = seen != 0;
++			answer->known = 1;
++		}
++	}
++}
++
++static uint8_t Split_Heard(OpenGLRenderer *renderer, GLuint query)
++{
++	SplitAnswer *answer = Split_Answer(renderer, query);
++	GLuint seen = 1;
++	if (answer != NULL)
++	{
++		answer->query = 0;
++		if (answer->known) return answer->seen;
++	}
++	renderer->glGetQueryObjectuiv(query, GL_QUERY_RESULT, &seen);
++	return seen != 0;
++}
++
++static void Split_Unasked(OpenGLRenderer *renderer, GLuint *query)
++{
++	SplitAnswer *answer = *query != 0 ? Split_Answer(renderer, *query) : NULL;
++	if (answer != NULL) answer->query = 0;
++	if (*query != 0) renderer->glDeleteQueries(1, query);
++	*query = 0;
++}
++
++static void Split_Forget(OpenGLRenderer *renderer, SplitEffect *effect)
++{
++	int32_t i;
++	for (i = 0; i < 6; i += 1)
++	{
++		if (effect->programs[i / 3][i % 3].handle != 0)
++		{
++			renderer->glDeleteProgram(effect->programs[i / 3][i % 3].handle);
++		}
++	}
++	for (i = 0; i < SPLIT_USES; i += 1)
++	{
++		Split_Unasked(renderer, &effect->uses[i].query);
++		if (effect->uses[i].kept[0] != 0)
++		{
++			renderer->split.attached = 0;
++			renderer->glDeleteTextures(2, effect->uses[i].kept);
++		}
++	}
++	if (effect->fewer.handle != 0)
++	{
++		renderer->glDeleteProgram(effect->fewer.handle);
++	}
++	SplitShader_Free(&effect->text[0]);
++	SplitShader_Free(&effect->text[1]);
++	SDL_free(effect->few);
++	SDL_free(effect);
++}
++
++/* A shader goes: MojoShader deletes every program made of it. */
++static void Split_ShaderGone(OpenGLRenderer *renderer, const void *shader)
++{
++	int32_t i;
++	for (i = 0; i < SPLIT_LISTS; i += 1)
++	{
++		SplitEffect **place = &renderer->split.effects[i];
++		while (*place != NULL)
++		{
++			SplitEffect *effect = *place;
++			if (effect->vs == shader || effect->ps == shader)
++			{
++				*place = effect->next;
++				Split_Forget(renderer, effect);
++			}
++			else
++			{
++				place = &effect->next;
++			}
++		}
++	}
++}
++
++static void Split_Destroy(OpenGLRenderer *renderer)
++{
++	int32_t i;
++	if (renderer->split.drawn > 0) FNA3D_LogInfo("Effects drawn in two parts: %u times, %u without a new small picture, %u not where expected", renderer->split.drawn, renderer->split.served, renderer->split.lost);
++	for (i = 0; i < SPLIT_LISTS; i += 1) while (renderer->split.effects[i] != NULL)
++	{
++		SplitEffect *effect = renderer->split.effects[i];
++		renderer->split.effects[i] = effect->next;
++		Split_Forget(renderer, effect);
++	}
++	for (i = 0; i < SPLIT_PICTURES; i += 1) if (renderer->split.pictures[i].handle != 0)
++	{
++		renderer->glDeleteTextures(1, &renderer->split.pictures[i].handle);
++	}
++	if (renderer->split.framebuffer != 0)
++	{
++		renderer->glDeleteFramebuffers(1, &renderer->split.framebuffer);
++	}
++	if (renderer->split.readFramebuffer != 0)
++	{
++		renderer->glDeleteFramebuffers(1, &renderer->split.readFramebuffer);
++	}
++	if (renderer->split.downTexture != 0)
++	{
++		renderer->glDeleteTextures(1, &renderer->split.downTexture);
++	}
++	if (renderer->split.room != 0)
++	{
++		renderer->glDeleteBuffers(1, &renderer->split.room);
++	}
++}
++
++static SplitEffect* Split_Find(OpenGLRenderer *renderer)
++{
++	MOJOSHADER_glShader *vs, *ps;
++	const MOJOSHADER_parseData *vertex, *pixel;
++	SplitEffect **list, *effect;
++	int32_t i, regs = 0;
++
++	MOJOSHADER_glGetBoundShaders(&vs, &ps);
++	if (vs == NULL || ps == NULL)
++	{
++		return NULL;
++	}
++	list = &renderer->split.effects[((size_t) ps >> 5) % SPLIT_LISTS];
++	for (effect = *list; effect != NULL; effect = effect->next)
++	{
++		if (effect->ps == ps && effect->vs == vs)
++		{
++			return effect->usable || effect->few != NULL ? effect : NULL;
++		}
++	}
++
++	effect = (SplitEffect*) SDL_calloc(1, sizeof(SplitEffect));
++	if (effect == NULL)
++	{
++		return NULL;
++	}
++	effect->vs = vs;
++	effect->ps = ps;
++	effect->next = *list;
++	*list = effect;
++
++	vertex = MOJOSHADER_glGetShaderParseData(vs);
++	pixel = MOJOSHADER_glGetShaderParseData(ps);
++	if ((pixel->instruction_count < 24 && SDL_strstr(pixel->output, "for (int ") == NULL) || vertex->sampler_count != 0 || pixel->sampler_count > 15)
++	{
++		return NULL;
++	}
++	for (i = 0; i < vertex->uniform_count; i += 1)
++	{
++		if (vertex->uniforms[i].constant) return NULL;
++	}
++	for (i = 0; i < pixel->uniform_count; i += 1)
++	{
++		if (pixel->uniforms[i].constant) return NULL;
++		if (pixel->uniforms[i].type == MOJOSHADER_UNIFORM_FLOAT)
++		{
++			regs = SDL_max(regs, pixel->uniforms[i].index + SDL_max(pixel->uniforms[i].array_count, 1));
++		}
++	}
++	effect->registers = SDL_min(regs, SPLIT_REGISTERS);
++	effect->manyRegisters = regs > SPLIT_REGISTERS;
++	for (i = 0; i < 2; i += 1)
++	{
++		effect->usable |= SplitShader_Create(pixel->output, (uint8_t) i, &effect->text[i]) << i;
++	}
++	if (pixel->instruction_count < 24 && !effect->text[0].readsImage)
++	{
++		for (i = 0; i < 2; i += 1) SplitShader_Free(&effect->text[i]);
++		effect->usable = 0;
++	}
++	effect->few = SplitShader_FewReads(pixel->output, &effect->reads);
++	if (effect->few != NULL && effect->text[0].readsImage)
++	{
++		SplitShader_Free(&effect->text[0]);
++		effect->usable &= ~1;
++	}
++	return effect->usable || effect->few != NULL ? effect : NULL;
++}
++
++/* The constants as the program has them, one after the other. settings: other ones for the pixels. */
++static void Split_Use(OpenGLRenderer *renderer, SplitEffect *effect, const SplitProgram *program, const float *settings)
++{
++	float *floats[2];
++	int *ints[2];
++	unsigned char *bools[2];
++	int32_t i, j, k;
++
++	MOJOSHADER_glMapUniformBufferMemory(&floats[0], &ints[0], &bools[0], &floats[1], &ints[1], &bools[1]);
++	if (settings != NULL) floats[1] = (float*) settings;
++	renderer->glUseProgram(program->handle);
++	for (i = 0; i < 2; i += 1)
++	{
++		const MOJOSHADER_parseData *data = MOJOSHADER_glGetShaderParseData((MOJOSHADER_glShader*) (i ? effect->ps : effect->vs));
++		int32_t counts[3] = { 0, 0, 0 };
++		for (j = 0; j < data->uniform_count; j += 1)
++		{
++			const MOJOSHADER_uniform *uniform = &data->uniforms[j];
++			const int32_t size = SDL_max(uniform->array_count, 1), type = uniform->type;
++			int32_t *count = &counts[type == MOJOSHADER_UNIFORM_FLOAT ? 0 : type == MOJOSHADER_UNIFORM_INT ? 1 : 2];
++			if (*count + size > SPLIT_CONSTANTS) continue; /* Never: 256 registers at most */
++			if (type == MOJOSHADER_UNIFORM_FLOAT)
++			{
++				SDL_memcpy(renderer->split.floats + *count * 4, floats[i] + uniform->index * 4, size * 16);
++			}
++			else if (type == MOJOSHADER_UNIFORM_INT)
++			{
++				SDL_memcpy(renderer->split.ints + *count * 4, ints[i] + uniform->index * 4, size * 16);
++			}
++			else for (k = 0; k < size; k += 1)
++			{
++				renderer->split.bools[*count + k] = bools[i][uniform->index + k];
++			}
++			*count += size;
++		}
++		if (program->constants[i][0] >= 0 && counts[0]) renderer->glUniform4fv(program->constants[i][0], counts[0], renderer->split.floats);
++		if (program->constants[i][1] >= 0 && counts[1]) renderer->glUniform4iv(program->constants[i][1], counts[1], renderer->split.ints);
++		if (program->constants[i][2] >= 0 && counts[2]) renderer->glUniform1iv(program->constants[i][2], counts[2], renderer->split.bools);
++	}
++	if (program->flip >= 0)
++	{
++		/* As MOJOSHADER_glProgramViewportInfo */
++		renderer->glUniform1f(program->flip, renderer->renderTargetBound ? -1.0f : 1.0f);
++	}
++	if (program->turn >= 0)
++	{
++		renderer->glUniform1f(program->turn, renderer->split.turn);
++	}
++	if (program->view >= 0)
++	{
++		renderer->glUniform4f(program->view, (float) renderer->viewport.x, (float) renderer->viewport.y, 1.0f / renderer->viewport.w, 1.0f / renderer->viewport.h);
++	}
++}
++
++static void Split_Room(OpenGLRenderer *renderer, GLuint handle, int32_t w, int32_t h)
++{
++	renderer->glBindTexture(GL_TEXTURE_2D, handle);
++	renderer->glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA16F, w, h, 0, GL_RGBA, GL_HALF_FLOAT, NULL);
++	renderer->glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
++	renderer->glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
++	renderer->glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
++	renderer->glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
++}
++
++/* The two that only this use draws into */
++static void Split_Keep(OpenGLRenderer *renderer, SplitUse *use, int32_t w, int32_t h)
++{
++	int32_t i;
++	if (use->kept[0] == 0) renderer->glGenTextures(2, use->kept);
++	else if (use->keptW == w && use->keptH == h) return;
++	renderer->glActiveTexture(GL_TEXTURE0 + SPLIT_UNIT);
++	for (i = 0; i < 2; i += 1) Split_Room(renderer, use->kept[i], w, h);
++	renderer->glActiveTexture(GL_TEXTURE0);
++	use->keptW = w;
++	use->keptH = h;
++	use->keyed = 0;
++}
++
++static GLuint Split_Picture(OpenGLRenderer *renderer, int32_t w, int32_t h)
++{
++	int32_t i, oldest = 0;
++	SplitPicture *picture;
++
++	renderer->glActiveTexture(GL_TEXTURE0 + SPLIT_UNIT);
++	for (i = 0; i < SPLIT_PICTURES; i += 1)
++	{
++		picture = &renderer->split.pictures[i];
++		if (picture->handle != 0 && picture->w == w && picture->h == h)
++		{
++			break;
++		}
++		if (picture->last < renderer->split.pictures[oldest].last)
++		{
++			oldest = i;
++		}
++	}
++	if (i < SPLIT_PICTURES)
++	{
++		renderer->glBindTexture(GL_TEXTURE_2D, picture->handle);
++	}
++	else
++	{
++		picture = &renderer->split.pictures[oldest];
++		if (picture->handle == 0)
++		{
++			renderer->glGenTextures(1, &picture->handle);
++		}
++		picture->w = w;
++		picture->h = h;
++		Split_Room(renderer, picture->handle, w, h);
++	}
++	renderer->glActiveTexture(GL_TEXTURE0);
++	picture->last = renderer->split.picture + 1;
++	return picture->handle;
++}
++
++/* The long part, into the small picture, which stays bound for the rest. */
++static void Split_DrawSmall(OpenGLRenderer *renderer, SplitEffect *effect, GLuint into, const float *settings, uint8_t early, const SplitDraw *draw, int32_t scale)
++{
++	const FNA3D_Viewport *vp = &renderer->viewport;
++	const int32_t by = SDL_max(scale, 1), w = (vp->w + by - 1) / by, h = (vp->h + by - 1) / by;
++	const GLuint target = renderer->currentDrawFramebuffer, picture = into != 0 ? into : Split_Picture(renderer, w, h);
++	const uint8_t masked = renderer->colorWriteEnable != FNA3D_COLORWRITECHANNELS_ALL;
++	const FNA3D_Vec4 empty = { SPLIT_EMPTY, SPLIT_EMPTY, SPLIT_EMPTY, SPLIT_EMPTY };
++	OpenGLTexture *downSource = NULL;
++
++	renderer->split.turn = 0.0f;
++	if (renderer->split.framebuffer == 0)
++	{
++		renderer->glGenFramebuffers(1, &renderer->split.framebuffer);
++	}
++	BindDrawFramebuffer(renderer, renderer->split.framebuffer);
++	if (renderer->alphaBlendEnable) renderer->glDisable(GL_BLEND);
++	if (renderer->zEnable) renderer->glDisable(GL_DEPTH_TEST);
++	if (renderer->stencilEnable) renderer->glDisable(GL_STENCIL_TEST);
++	if (renderer->scissorTestEnable) renderer->glDisable(GL_SCISSOR_TEST);
++	if (masked) renderer->glColorMask(1, 1, 1, 1);
++
++	/* Downscale the sampled source texture to the small picture size so blur loops stay cache-local. */
++	if (	effect->text[early].readsImage &&
++		scale >= 2 &&
++		renderer->textures[0] != NULL &&
++		renderer->textures[0]->target == GL_TEXTURE_2D &&
++		renderer->textures[0]->format == FNA3D_SURFACEFORMAT_COLOR &&
++		renderer->textures[0]->twod.width > w &&
++		renderer->textures[0]->twod.height > h	)
++	{
++		const GLuint prevRead = renderer->currentReadFramebuffer;
++		downSource = renderer->textures[0];
++		if (renderer->split.readFramebuffer == 0)
++		{
++			renderer->glGenFramebuffers(1, &renderer->split.readFramebuffer);
++		}
++		if (renderer->split.downTexture == 0)
++		{
++			renderer->glGenTextures(1, &renderer->split.downTexture);
++		}
++		renderer->glActiveTexture(GL_TEXTURE0);
++		renderer->glBindTexture(GL_TEXTURE_2D, renderer->split.downTexture);
++		if (renderer->split.downW != w || renderer->split.downH != h)
++		{
++			renderer->glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
++			renderer->glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
++			renderer->glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
++			renderer->glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
++			renderer->glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
++			renderer->split.downW = w;
++			renderer->split.downH = h;
++		}
++		BindReadFramebuffer(renderer, renderer->split.readFramebuffer);
++		renderer->glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, downSource->handle, 0);
++		renderer->glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, renderer->split.downTexture, 0);
++		renderer->split.attached = 0;
++		renderer->glBlitFramebuffer(0, 0, downSource->twod.width, downSource->twod.height, 0, 0, w, h, GL_COLOR_BUFFER_BIT, GL_LINEAR);
++		renderer->glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0);
++		BindReadFramebuffer(renderer, prevRead);
++	}
++
++	if (renderer->split.attached != picture)
++	{
++		renderer->glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, picture, 0);
++		renderer->split.attached = picture;
++	}
++	renderer->glViewport(0, 0, w, h);
++	renderer->glClearColor(empty.x, empty.y, empty.z, empty.w);
++	renderer->currentClearColor = empty;
++	renderer->glClear(GL_COLOR_BUFFER_BIT);
++	if (scale > 0)
++	{
++		const SplitProgram *prog = &effect->programs[early][SPLIT_SMALL];
++		Split_Use(renderer, effect, prog, settings);
++		if (prog->stride >= 0)
++		{
++			const SplitShader *sh = &effect->text[early];
++			int32_t turns = sh->loops > 0 ? sh->loopTurns[0] : 0;
++			int32_t st = 1;
++			if (turns < 0 && sh->loops > 0)
++			{
++				float *uf, *pf;
++				int *ui, *pi;
++				unsigned char *ub, *pb;
++				MOJOSHADER_glMapUniformBufferMemory(&uf, &ui, &ub, &pf, &pi, &pb);
++				turns = pi[sh->loopRegister[0] * 4];
++			}
++			if (scale >= 2 && turns >= 16)
++			{
++				st = SDL_min(scale, 3);
++			}
++			renderer->glUniform1f(prog->stride, (float) st);
++		}
++		Split_Issue(renderer, draw);
++	}
++	if (downSource != NULL)
++	{
++		renderer->glActiveTexture(GL_TEXTURE0);
++		renderer->glBindTexture(GL_TEXTURE_2D, downSource->handle);
++	}
++	if (renderer->alphaBlendEnable) renderer->glEnable(GL_BLEND);
++	if (renderer->zEnable) renderer->glEnable(GL_DEPTH_TEST);
++	if (renderer->stencilEnable) renderer->glEnable(GL_STENCIL_TEST);
++	if (renderer->scissorTestEnable) renderer->glEnable(GL_SCISSOR_TEST);
++	if (masked)
++	{
++		renderer->glColorMask(
++			(renderer->colorWriteEnable & FNA3D_COLORWRITECHANNELS_RED) != 0,
++			(renderer->colorWriteEnable & FNA3D_COLORWRITECHANNELS_GREEN) != 0,
++			(renderer->colorWriteEnable & FNA3D_COLORWRITECHANNELS_BLUE) != 0,
++			(renderer->colorWriteEnable & FNA3D_COLORWRITECHANNELS_ALPHA) != 0
++		);
++	}
++	renderer->glViewport(vp->x, vp->y, vp->w, vp->h);
++	BindDrawFramebuffer(renderer, target);
++}
++
++/* Draws only where both ways differ too much, 4 pixels of every "apart" in each direction, without changing anything. */
++static void Split_DrawCheck(OpenGLRenderer *renderer, SplitEffect *effect, SplitUse *use, const SplitDraw *draw, int32_t apart)
++{
++	const uint32_t turn = use->looks++;
++	const int32_t cells = apart / 4;
++	const SplitProgram *program = &effect->programs[use->early][SPLIT_CHECK];
++
++	if (use->query == 0)
++	{
++		renderer->glGenQueries(1, &use->query);
++	}
++	Split_Use(renderer, effect, program, NULL);
++	/* 5 and 7 have nothing in common with the number of places: all of them get their turn. */
++	/* Several of them in one target: their alphas add up. */
++	renderer->glUniform1f(program->many, use->seen ? (float) SDL_max(effect->used, effect->usedLast) : 0.0f);
++	renderer->glUniform4f(program->look, (float) (turn * 5 % cells * 4), (float) ((turn * 7 + turn / cells) % cells * 4), (float) apart, !use->loose ? splitSeen : use->level == 1 && use->early ? splitHalf : splitLoose);
++	renderer->glUniform1f(program->loose, use->loose);
++	renderer->glColorMask(0, 0, 0, 0);
++	if (renderer->zEnable) renderer->glDisable(GL_DEPTH_TEST);
++	if (renderer->stencilEnable) renderer->glDisable(GL_STENCIL_TEST);
++	renderer->glBeginQuery(GL_ANY_SAMPLES_PASSED, use->query);
++	Split_Issue(renderer, draw);
++	renderer->glEndQuery(GL_ANY_SAMPLES_PASSED);
++	Split_Asked(renderer, use->query);
++	if (renderer->zEnable) renderer->glEnable(GL_DEPTH_TEST);
++	if (renderer->stencilEnable) renderer->glEnable(GL_STENCIL_TEST);
++	renderer->glColorMask(
++		(renderer->colorWriteEnable & FNA3D_COLORWRITECHANNELS_RED) != 0,
++		(renderer->colorWriteEnable & FNA3D_COLORWRITECHANNELS_GREEN) != 0,
++		(renderer->colorWriteEnable & FNA3D_COLORWRITECHANNELS_BLUE) != 0,
++		(renderer->colorWriteEnable & FNA3D_COLORWRITECHANNELS_ALPHA) != 0
++	);
++}
++
++static uint8_t Split_Good(OpenGLRenderer *renderer, SplitEffect *effect, SplitUse *use, const SplitDraw *draw, int32_t level)
++{
++	Split_DrawSmall(renderer, effect, 0, NULL, use->early, draw, splitScales[level]);
++	Split_DrawCheck(renderer, effect, use, draw, 16);
++	return !Split_Heard(renderer, use->query);
++}
++
++/* 0: nothing is soft enough */
++static int32_t Split_ChooseLevel(OpenGLRenderer *renderer, SplitEffect *effect, SplitUse *use, const SplitDraw *draw)
++{
++	int32_t level = 3;
++	if (Split_Good(renderer, effect, use, draw, level))
++	{
++		while (level + 1 < SDL_arraysize(splitScales) && Split_Good(renderer, effect, use, draw, level + 1)) level += 1;
++	}
++	else
++	{
++		for (level -= 1; level > 0 && !Split_Good(renderer, effect, use, draw, level); level -= 1);
++	}
++	return level;
++}
++
++static void Split_Choose(OpenGLRenderer *renderer, SplitEffect *effect, SplitUse *use, const SplitDraw *draw)
++{
++	use->early = effect->usable == 2;
++	use->loose = 0;
++	use->level = Split_ChooseLevel(renderer, effect, use, draw);
++	/* The early cut costs more for every pixel: only for those that need it. */
++	if (use->level < 3 && effect->usable == 3)
++	{
++		const int32_t level = use->level;
++		use->early = 1;
++		use->level = Split_ChooseLevel(renderer, effect, use, draw);
++		if (use->level <= level)
++		{
++			use->early = 0;
++			use->level = level;
++		}
++	}
++	/* Fine grain with sharp edges: nothing smaller is the same. It is still the same to the eye in a half or a third of the size, where each of
++	 * these would take 45 ms of every picture. */
++	if (use->level == 0 && !effect->text[0].readsImage)
++	{
++		use->loose = 1;
++		use->early = effect->usable != 1;
++		for (use->level = 2; use->level > 0 && !Split_Good(renderer, effect, use, draw, use->level); use->level -= 1);
++		use->loose = use->level > 0;
++	}
++}
++
++/* The same choice without waiting for the chip: one look in a picture, whose answer is read three pictures later.
++ * Meanwhile it is drawn as before, or in a quarter of the size when it is new. */
++static void Split_BeginChoice(SplitEffect *effect, SplitUse *use, int32_t was)
++{
++	if (was == 0)
++	{
++		use->level = 3;
++		use->early = effect->usable == 2;
++	}
++	else if (was != use->w)
++	{
++		/* The target is held smaller, or not any more: the same points as before, or more */
++		const float wanted = (float) splitScales[SDL_max(use->level, 0)] * use->w / was + 0.1f;
++		for (use->level = SDL_arraysize(splitScales) - 1; use->level > 0 && splitScales[use->level] > wanted; use->level -= 1);
++	}
++	use->choosing = 1;
++	use->probe = 3;
++	use->best = 0;
++	use->asked = 0;
++}
++
++/* Returns 1 when the choice is made. */
++static uint8_t Split_Choosing(OpenGLRenderer *renderer, SplitEffect *effect, SplitUse *use, const SplitDraw *draw)
++{
++	const uint32_t picture = renderer->split.picture;
++	use->grow = picture + SPLIT_AGAIN;
++	use->next = picture + 1;
++	if (use->asked != 0 && use->asked + 3 <= picture)
++	{
++		const uint8_t good = !Split_Heard(renderer, use->query);
++		const int32_t probe = use->probe;
++		uint8_t over = 0;
++		use->asked = 0;
++		if (use->choosing == 3)
++		{
++			if (good || probe == 1)
++			{
++				use->loose = good;
++				use->early = effect->usable != 1;
++				use->level = good ? probe : 0;
++				use->choosing = 0;
++				return 1;
++			}
++			use->probe -= 1;
++		}
++		else
++		{
++			/* Up from 3 as long as it is good, or down until it is */
++			static const int32_t last = SDL_arraysize(splitScales) - 1;
++			int32_t found = -1;
++			if (good) { if (probe >= 3 && probe < last) use->probe += 1; else found = probe; }
++			else if (probe > 3) found = probe - 1;
++			else if (probe == 1) found = 0;
++			else use->probe -= 1;
++			over = found >= 0;
++			if (over && use->choosing == 1 && found < 3 && effect->usable == 3)
++			{
++				/* The early cut costs more for every pixel: only for those that need it. */
++				use->best = found;
++				use->choosing = 2;
++				use->probe = 3;
++				over = 0;
++			}
++			else if (over)
++			{
++				use->early = use->choosing == 2 ? found > use->best : effect->usable == 2;
++				use->loose = 0;
++				use->level = SDL_max(found, use->best);
++				if (use->level == 0 && !effect->text[0].readsImage)
++				{
++					use->choosing = 3;
++					use->probe = 2;
++					over = 0;
++				}
++			}
++		}
++		if (over)
++		{
++			use->choosing = 0;
++			return 1;
++		}
++	}
++	if (use->asked == 0 && renderer->split.probed != picture)
++	{
++		const uint8_t early = use->early, loose = use->loose;
++		const int32_t level = use->level;
++		use->early = use->choosing == 3 ? effect->usable != 1 : use->choosing == 2 || effect->usable == 2;
++		use->loose = use->choosing == 3;
++		use->level = use->probe;
++		Split_DrawSmall(renderer, effect, 0, NULL, use->early, draw, splitScales[use->level]);
++		Split_DrawCheck(renderer, effect, use, draw, 16);
++		use->early = early;
++		use->loose = loose;
++		use->level = level;
++		use->asked = picture;
++		use->askedBetween = 0;
++		renderer->split.probed = picture;
++	}
++	return 0;
++}
++
++/* Whether what is drawn into the current target will be shown through its alpha. -1: nobody knows yet. */
++static int32_t Split_Shown(OpenGLRenderer *renderer)
++{
++	OpenGLTexture *target = renderer->split.target;
++	const uint32_t recent = renderer->split.picture - 4;
++	if (renderer->alphaBlendEnable && renderer->srcBlend == FNA3D_BLEND_SOURCEALPHA) return 1;
++	if (target == NULL) return 0;
++	target->cut = 1;
++	if (target->asItIs >= recent) return 0;
++	return target->throughAlpha >= recent ? 1 : -1;
++}
++
++/* Whether what the effect is given has changed: another room, another fog. What moves all the time does not count. */
++static uint8_t Split_Changed(OpenGLRenderer *renderer, SplitEffect *effect, SplitUse *use)
++{
++	float *floats, *unused;
++	int *ints, *unusedInts;
++	unsigned char *bools, *unusedBools;
++	const uint32_t picture = renderer->split.picture, ticks = SDL_GetTicks();
++	const int32_t shown = Split_Shown(renderer);
++	uint8_t changed = (
++		use->waiting ||
++		use->last + SPLIT_AGAIN < picture ||
++		(use->last + 1 < picture && use->ticks + SPLIT_GAP < ticks) ||
++		use->w != renderer->viewport.w ||
++		use->h != renderer->viewport.h
++	);
++	int32_t i;
++
++	MOJOSHADER_glMapUniformBufferMemory(&unused, &unusedInts, &unusedBools, &floats, &ints, &bools);
++	if (SDL_memcmp(ints, use->ints, sizeof(use->ints)) != 0 || SDL_memcmp(bools, use->bools, sizeof(use->bools)) != 0)
++	{
++		changed = 1;
++		SDL_memcpy(use->ints, ints, sizeof(use->ints));
++		SDL_memcpy(use->bools, bools, sizeof(use->bools));
++	}
++	for (i = 0; i < effect->registers * 4; i += 1)
++	{
++		use->step[i] = use->last + 1 == picture ? floats[i] - use->floats[i] : 0.0f;
++	}
++	for (i = 0; i < effect->registers; i += 1)
++	{
++		if (SDL_memcmp(floats + i * 4, use->floats + i * 4, 16) != 0)
++		{
++			SDL_memcpy(use->floats + i * 4, floats + i * 4, 16);
++			if (use->moves[i] < SPLIT_MOVES)
++			{
++				use->moves[i] += 1;
++				use->changed[i] = 1;
++			}
++		}
++	}
++	use->last = picture;
++	use->ticks = ticks;
++	use->w = renderer->viewport.w;
++	use->h = renderer->viewport.h;
++	if (changed)
++	{
++		SDL_memset(use->moves, 0, sizeof(use->moves));
++		SDL_memset(use->changed, 0, sizeof(use->changed));
++		use->since = picture;
++		if (shown < 0 && !use->waiting)
++		{
++			/* One picture that nobody looked at. */
++			use->waiting = 1;
++			use->level = 3;
++			use->early = effect->usable == 2;
++			use->loose = 0;
++			use->asked = 0;
++			use->next = picture + 2;
++			return 0;
++		}
++		use->waiting = 0;
++	}
++	else if (use->since + 2 * SPLIT_MOVES < picture)
++	{
++		/* All at once, not at each step of something that fades. */
++		for (i = 0; i < effect->registers; i += 1)
++		{
++			changed |= use->changed[i] && use->moves[i] < SPLIT_MOVES;
++			use->changed[i] = 0;
++		}
++		changed |= shown >= 0 && use->seen != shown;
++		use->since = picture;
++	}
++	if (changed) use->seen = shown > 0;
++	return changed;
++}
++
++static void Split_Turns(SplitUse *use, int32_t turns)
++{
++	use->turns = turns;
++	use->hurried = 0;
++	if (turns == 1) use->keyed = 0;
++}
++
++static float Split_Length(const float *values, int32_t count)
++{
++	float all = 0.0f;
++	int32_t i;
++	for (i = 0; i < count; i += 1) all += values[i] * values[i];
++	return SDL_sqrtf(all);
++}
++
++/* The settings that the effect has if it goes on as it does, a few pictures later. */
++static void Split_Ahead(const SplitEffect *effect, SplitUse *use, const float *floats, float *later)
++{
++	const float length = Split_Length(use->step, effect->registers * 4);
++	float far = (float) use->turns;
++	int32_t i;
++	/* A slower game goes further from one picture to the next: the distance is what was looked at. */
++	if (use->span > 0.0f && length * far > use->span) far = SDL_max(use->span / length, 1.0f);
++	for (i = 0; i < effect->registers * 4; i += 1) later[i] = floats[i] + use->step[i] * far;
++}
++
++/* Where the settings are between the two small pictures. -1 when they went somewhere else. */
++static float Split_Where(const SplitEffect *effect, const SplitUse *use, const float *floats)
++{
++	const float *a = use->keys[use->from], *b = use->keys[1 - use->from];
++	float along = 0.0f, all = 0.0f, most = 0.0f, where;
++	int32_t i;
++	for (i = 0; i < effect->registers * 4; i += 1)
++	{
++		const float gap = b[i] - a[i];
++		along += (floats[i] - a[i]) * gap;
++		all += gap * gap;
++		most = SDL_max(most, SDL_fabsf(gap));
++	}
++	where = all > 0.0f ? along / all : 0.0f;
++	for (i = 0; i < effect->registers * 4; i += 1)
++	{
++		const float off = SDL_fabsf(floats[i] - a[i] - where * (b[i] - a[i]));
++		if (!(off <= most * 0.03f + SDL_fabsf(floats[i]) * 1.0e-6f)) return -1.0f;
++	}
++	return where < 0.0f ? (where > -0.03f ? 0.0f : -1.0f) : where;
++}
++
++/* The corners of this drawing, when it is one upright sprite. */
++static const SplitCorner* Split_Corners(OpenGLRenderer *renderer, const SplitDraw *draw)
++{
++	const SplitCorner *c = renderer->split.corners;
++	int32_t i;
++	if (	renderer->split.cornersBuffer == 0 ||
++		!draw->indexed || draw->count != 6 || draw->first != 0 || draw->indices != NULL ||
++		draw->base * (int32_t) sizeof(SplitCorner) != renderer->split.cornersAt ||
++		c[0].x == c[3].x || c[0].y == c[3].y ||
++		c[1].x != c[3].x || c[1].y != c[0].y || c[1].u != c[3].u || c[1].v != c[0].v ||
++		c[2].x != c[0].x || c[2].y != c[3].y || c[2].u != c[0].u || c[2].v != c[3].v	)
++	{
++		return NULL;
++	}
++	for (i = 1; i < 4; i += 1) if (c[i].color != c[0].color || c[i].z != c[0].z) return NULL;
++	for (i = 0; i < renderer->numVertexAttributes; i += 1) if (renderer->previousAttributeEnabled[i])
++	{
++		if (	renderer->attributes[i].currentBuffer != renderer->split.cornersBuffer ||
++			renderer->attributes[i].currentStride != sizeof(SplitCorner) ||
++			renderer->previousAttributeDivisor[i] != 0	)
++		{
++			return NULL;
++		}
++	}
++	return c;
++}
++
++/* A sprite may move without what it shows: a fog behind a window. Is every point of the screen the same in both? */
++static uint8_t Split_SamePlace(const SplitCorner *first, const SplitCorner *last, const SplitCorner *c)
++{
++	const float su = (last->u - first->u) / (last->x - first->x), sv = (last->v - first->v) / (last->y - first->y);
++	int32_t i;
++	if (first->color != c[0].color || first->z != c[0].z) return 0;
++	for (i = 0; i < 4; i += 3)
++	{
++		/* A tenth of a point at most */
++		if (!(SDL_fabsf(first->u + (c[i].x - first->x) * su - c[i].u) <= SDL_fabsf(su) * 0.1f)) return 0;
++		if (!(SDL_fabsf(first->v + (c[i].y - first->y) * sv - c[i].v) <= SDL_fabsf(sv) * 0.1f)) return 0;
++	}
++	return 1;
++}
++
++static uint8_t Split_Within(const SplitCorner *room, const SplitCorner *c)
++{
++	return (
++		SDL_min(c[0].x, c[3].x) >= SDL_min(room[0].x, room[1].x) && SDL_max(c[0].x, c[3].x) <= SDL_max(room[0].x, room[1].x) &&
++		SDL_min(c[0].y, c[3].y) >= SDL_min(room[0].y, room[1].y) && SDL_max(c[0].y, c[3].y) <= SDL_max(room[0].y, room[1].y)
++	);
++}
++
++/* Where the program takes the corners: at the ones with some room around them, or where they were. */
++static void Split_Aim(OpenGLRenderer *renderer, const SplitDraw *draw, GLuint buffer)
++{
++	const size_t before = renderer->supports_ARB_draw_elements_base_vertex ? 0 : (size_t) draw->base * sizeof(SplitCorner);
++	int32_t i;
++	for (i = 0; i < renderer->numVertexAttributes; i += 1) if (renderer->previousAttributeEnabled[i])
++	{
++		const OpenGLVertexAttribute *attr = &renderer->attributes[i];
++		renderer->glVertexAttribPointer(
++			i,
++			XNAToGL_VertexAttribSize[attr->currentFormat],
++			XNAToGL_VertexAttribType[attr->currentFormat],
++			attr->currentNormalized,
++			attr->currentStride,
++			(void*) ((size_t) attr->currentPointer - (buffer == renderer->split.room ? before : 0))
++		);
++	}
++}
++
++/* With a tenth more on each side: the camera may move until it is shown. */
++static void Split_Key(OpenGLRenderer *renderer, SplitEffect *effect, SplitUse *use, const SplitDraw *draw, int32_t which, const float *settings)
++{
++	SplitCorner room[4];
++	SplitDraw there = *draw;
++	const SplitCorner *c = use->corners;
++	const float w = (c[3].x - c[0].x) * 0.1f, h = (c[3].y - c[0].y) * 0.1f, u = (c[3].u - c[0].u) * 0.1f, v = (c[3].v - c[0].v) * 0.1f;
++	int32_t i;
++	for (i = 0; i < 4; i += 1)
++	{
++		const float right = (i & 1) ? 1.0f : -1.0f, down = (i & 2) ? 1.0f : -1.0f;
++		room[i] = c[i];
++		room[i].x += w * right;
++		room[i].u += u * right;
++		room[i].y += h * down;
++		room[i].v += v * down;
++	}
++	use->room[which][0] = room[0];
++	use->room[which][1] = room[3];
++	if (renderer->split.room == 0) renderer->glGenBuffers(1, &renderer->split.room);
++	BindVertexBuffer(renderer, renderer->split.room);
++	renderer->glBufferData(GL_ARRAY_BUFFER, sizeof(room), room, GL_STREAM_DRAW);
++	Split_Aim(renderer, draw, renderer->split.room);
++	there.base = 0;
++	SDL_memcpy(use->keys[which], settings, (size_t) effect->registers * 16);
++	/* The other registers are constants of the program, the same for both. */
++	Split_DrawSmall(renderer, effect, use->kept[which], use->keys[which], use->early, &there, splitScales[use->level]);
++	BindVertexBuffer(renderer, renderer->split.cornersBuffer);
++	Split_Aim(renderer, draw, renderer->split.cornersBuffer);
++}
++
++/* The small pictures for this one. Returns 1 when it is between two of them. */
++static uint8_t Split_Serve(OpenGLRenderer *renderer, SplitEffect *effect, SplitUse *use, const SplitDraw *draw, const float *floats, double cost)
++{
++	const uint32_t picture = renderer->split.picture, index = (uint32_t) (use - effect->uses);
++	const int32_t scale = splitScales[use->level], w = (renderer->viewport.w + scale - 1) / scale, h = (renderer->viewport.h + scale - 1) / scale;
++	const SplitCorner *corners = Split_Corners(renderer, draw);
++	float later[SPLIT_REGISTERS * 4], where = -1.0f;
++	uint8_t same;
++
++	if (	!renderer->split.reuse ||
++		effect->text[use->early].readsImage ||
++		corners == NULL ||
++		effect->manyRegisters ||
++		cost * w * h * (renderer->split.forced == -1 ? 1.0 : 1920.0 * 1080.0 / (renderer->viewport.w * renderer->viewport.h)) < SPLIT_WORTH_KEEPING	)	/* The tests draw small: as on a large screen */
++	{
++		Split_Turns(use, 1);
++		use->grow = picture + SPLIT_AGAIN;
++		Split_DrawSmall(renderer, effect, 0, NULL, use->early, draw, scale);
++		return 0;
++	}
++	same = use->placed && use->keptEarly == use->early && Split_SamePlace(&use->corners[0], &use->corners[3], corners);
++	SDL_memcpy(use->corners, corners, sizeof(use->corners));
++	use->placed = 1;
++	if (!same || use->keptW != w || use->keptH != h)
++	{
++		/* Not all of them in the same picture */
++		if (!same)
++		{
++			Split_Turns(use, 1);
++			use->grow = picture + SPLIT_MOVES + index * 3;
++			use->span = 0.0f;
++		}
++		use->keptEarly = use->early;
++		Split_Keep(renderer, use, w, h);
++	}
++	else if (use->turns == 1 && use->asked == 0 && use->grow <= picture)
++	{
++		Split_Turns(use, renderer->split.reuse == 2 ? SPLIT_TURNS : 2);
++		use->next = picture;
++	}
++	if (use->turns == 1)
++	{
++		Split_DrawSmall(renderer, effect, 0, NULL, use->early, draw, scale);
++		return 0;
++	}
++
++	if (use->keyed && !(Split_Within(use->room[0], corners) && Split_Within(use->room[1], corners)))
++	{
++		/* The camera went too far. */
++		use->keyed = 0;
++	}
++	if (use->keyed) where = Split_Where(effect, use, floats);
++	if (where < 0.0f || where > 2.0f)
++	{
++		renderer->split.lost += use->keyed;
++		use->hurried += use->keyed;
++		if (use->hurried > SPLIT_MOVES)
++		{
++			/* It never goes where it is expected. */
++			Split_Turns(use, 1);
++			use->grow = picture + SPLIT_HIGHER;
++			Split_DrawSmall(renderer, effect, 0, NULL, use->early, draw, scale);
++			return 0;
++		}
++		use->from = 0;
++		Split_Key(renderer, effect, use, draw, 0, floats);
++		Split_Ahead(effect, use, floats, later);
++		Split_Key(renderer, effect, use, draw, 1, later);
++		use->keyed = 1;
++		where = 0.0f;
++	}
++	else if (where >= 0.999f && Split_Length(use->step, effect->registers * 4) > 0.0f)
++	{
++		/* The second one is now: it becomes the first. */
++		Split_Ahead(effect, use, floats, later);
++		Split_Key(renderer, effect, use, draw, use->from, later);
++		use->from = 1 - use->from;
++		where = SDL_max(Split_Where(effect, use, floats), 0.0f);
++		use->hurried = 0;
++	}
++	else
++	{
++		renderer->split.served += 1;
++	}
++	renderer->glActiveTexture(GL_TEXTURE0 + SPLIT_UNIT);
++	renderer->glBindTexture(GL_TEXTURE_2D, use->kept[use->from]);
++	renderer->glActiveTexture(GL_TEXTURE0 + SPLIT_UNIT + 1);
++	renderer->glBindTexture(GL_TEXTURE_2D, use->kept[1 - use->from]);
++	renderer->glActiveTexture(GL_TEXTURE0);
++	/* Nearly nothing of an empty place would not be noticed as one. */
++	renderer->split.turn = renderer->split.reuse == 2 || where < 0.01f ? 0.0f : SDL_min(where, 1.0f);
++	/* In the middle is where a mix is the furthest from what it stands for. */
++	return where > 0.2f && where < 0.8f;
++}
++
++/* What was seen, or not, between two small pictures. Returns 0 when it has nothing to do with them. */
++static uint8_t Split_Between(SplitUse *use, uint32_t picture, uint8_t seen)
++{
++	if (!use->askedBetween)
++	{
++		return 0;
++	}
++	if (use->turns == 1)
++	{
++		return 1;
++	}
++	if (seen && use->turns == 2 && use->level > 1 && !use->larger)
++	{
++		/* So close to each other it is not the mix, but the size: a larger one, far apart, costs less than a small one each time. */
++		use->level -= 1;
++		use->larger = 1;
++		use->grow = picture + SPLIT_MOVES;
++		use->next = picture;
++	}
++	else if (seen)
++	{
++		/* Two pictures apart, a larger one costs as much as a small one each time. */
++		const int32_t turns = use->larger && use->turns <= 4 ? 1 : use->turns / 2;
++		if (turns == 1 && use->larger)
++		{
++			use->level += 1;
++			use->larger = 0;
++		}
++		use->goodTurns = SDL_min(use->goodTurns, turns);
++		Split_Turns(use, SDL_max(turns, 1));
++		use->span = use->askedSpan * 0.5f;
++		use->keyed = 0;
++		use->grow = picture + SPLIT_GROW;
++	}
++	else
++	{
++		use->goodTurns = SDL_max(use->goodTurns, use->turns);
++		use->span = SDL_max(use->span, use->askedSpan * 1.1f);
++		/* What is loose already has nothing left to lose. */
++		if (use->turns < (use->loose ? SPLIT_TURNS / 2 : SPLIT_TURNS) && use->grow <= picture)
++		{
++			Split_Turns(use, use->turns * 2);
++			use->span = use->askedSpan * 2.2f;
++			use->next = picture;
++		}
++	}
++	return 1;
++}
++
++/* A blur of less than a pixel around each one. The image has to be drawn at its own size: that is where four reads are enough. */
++static uint8_t Split_TryFew(OpenGLRenderer *renderer, SplitEffect *effect, const SplitDraw *draw)
++{
++	const OpenGLTexture *image = renderer->textures[effect->reads.image];
++	float *floats, *unused, far;
++	int *ints, *unusedInts;
++	unsigned char *bools, *unusedBools;
++
++	if (	image->target != GL_TEXTURE_2D ||
++		image->hasMipmaps ||
++		image->filter != FNA3D_TEXTUREFILTER_LINEAR ||
++		image->twod.width != renderer->viewport.w ||
++		image->twod.height != renderer->viewport.h	)
++	{
++		return 0;
++	}
++	MOJOSHADER_glMapUniformBufferMemory(&unused, &unusedInts, &unusedBools, &floats, &ints, &bools);
++	far = SDL_fabsf(floats[effect->reads.reg * 4 + effect->reads.part]) * effect->reads.times;
++	if (!(far * SDL_max(image->twod.width, image->twod.height) <= 1.0f))
++	{
++		return 0;
++	}
++	if (effect->fewer.handle == 0)
++	{
++		GLint bound = 0;
++		renderer->glGetIntegerv(GL_CURRENT_PROGRAM, &bound);
++		effect->whole = (GLuint) bound;
++		if (!Split_Build(renderer, effect, &effect->fewer, effect->few))
++		{
++			SDL_free(effect->few);
++			effect->few = NULL;
++			return 0;
++		}
++		FNA3D_LogInfo("Blur of %.2f pixels: 4 reads", far * image->twod.width);
++	}
++	Split_Use(renderer, effect, &effect->fewer, NULL);
++	Split_Issue(renderer, draw);
++	renderer->glUseProgram(effect->whole);
++	return 1;
++}
++
++/* Returns 0 when the usual draw has to be done. */
++/* Something that comes and goes, snow or a reflection: the empty moments between would be taken for something soft each time. */
++static uint32_t Split_Later(SplitUse *use)
++{
++	if (use->faults < 6) use->faults += 1;
++	return SPLIT_HIGHER << (use->faults - 1);
++}
++
++static uint8_t Split_TryDraw(OpenGLRenderer *renderer, const SplitDraw *draw)
++{
++	SplitEffect *effect = Split_Find(renderer);
++	SplitUse *use;
++	const SplitShader *text;
++	const uint32_t picture = renderer->split.picture;
++	float *floats, *unused;
++	int *ints, *unusedInts;
++	unsigned char *bools, *unusedBools;
++	double cost, many[SPLIT_LOOPS];
++	int32_t i, was;
++	uint8_t forced = 0, between, chosen = 0;
++
++	if (	effect == NULL ||
++		renderer->fillMode != FNA3D_FILLMODE_SOLID ||
++		renderer->currentDrawBuffers > 1 ||
++		renderer->split.querying	)
++	{
++		return 0;
++	}
++	if (effect->few != NULL && Split_TryFew(renderer, effect, draw))
++	{
++		return 1;
++	}
++	if (!effect->usable)
++	{
++		return 0;
++	}
++
++	MOJOSHADER_glMapUniformBufferMemory(&unused, &unusedInts, &unusedBools, &floats, &ints, &bools);
++	text = &effect->text[effect->usable == 2];
++	cost = text->cost;
++	for (i = 0; i < text->loops; i += 1)
++	{
++		/* The one it is in comes before it. */
++		const int32_t turns = text->loopTurns[i] >= 0 ? text->loopTurns[i] : ints[text->loopRegister[i] * 4], in = text->loopIn[i];
++		many[i] = (double) SDL_clamp(turns, 0, 255) * (in >= 0 ? many[in] : 1.0);
++		cost += text->loopCost[i] * many[i];
++	}
++	if (cost * renderer->viewport.w * renderer->viewport.h < SPLIT_WORTH && renderer->split.forced == -1)
++	{
++		return 0;
++	}
++
++	if (effect->picture != picture)
++	{
++		effect->usedLast = effect->picture + 1 == picture ? effect->used : 0;
++		effect->picture = picture;
++		effect->used = 0;
++	}
++	if (effect->used == SPLIT_USES)
++	{
++		return 0;
++	}
++	use = &effect->uses[effect->used++];
++
++	if (!effect->built)
++	{
++		GLint bound = 0;
++		renderer->glGetIntegerv(GL_CURRENT_PROGRAM, &bound);
++		effect->whole = (GLuint) bound;
++		effect->built = 1;
++		for (i = 0; i < 2; i += 1) if (effect->usable & (1 << i))
++		{
++			if (	!Split_Build(renderer, effect, &effect->programs[i][SPLIT_SMALL], effect->text[i].small) ||
++				!Split_Build(renderer, effect, &effect->programs[i][SPLIT_LARGE], effect->text[i].large) ||
++				!Split_Build(renderer, effect, &effect->programs[i][SPLIT_CHECK], effect->text[i].check)	)
++			{
++				effect->usable &= ~(1 << i);
++			}
++		}
++		if (!effect->usable)
++		{
++			return 0;
++		}
++	}
++
++	if (renderer->split.forced >= 0)
++	{
++		/* 100 and more: the early cut */
++		forced = renderer->split.forced >= 100;
++		if (!(effect->usable & (1 << forced)))
++		{
++			return 0;
++		}
++		Split_DrawSmall(renderer, effect, 0, NULL, forced, draw, renderer->split.forced % 100);
++	}
++	else
++	{
++		was = use->w;
++		if (Split_Changed(renderer, effect, use))
++		{
++			if (renderer->split.forced == -2)
++			{
++				Split_Choose(renderer, effect, use, draw);
++				chosen = 1;
++			}
++			else
++			{
++				Split_BeginChoice(effect, use, was);
++			}
++			Split_Turns(use, 1);
++		}
++		if (use->choosing && !use->waiting)
++		{
++			chosen = Split_Choosing(renderer, effect, use, draw);
++		}
++		if (chosen)
++		{
++			Split_Turns(use, 1);
++			use->goodTurns = 0;
++			use->larger = 0;
++			use->placed = 0;
++			use->asked = 0;
++			use->trying = 0;
++			use->faults = 0;
++			use->next = picture + (use->level > 1 ? 4 : SPLIT_HIGHER);
++			FNA3D_LogInfo(
++				"Effect of %d operations: 1/%d of %dx%d%s%s", (int32_t) cost, use->level > 0 ? splitScales[use->level] : 1,
++				use->w, use->h, use->early ? ", early cut" : "", use->loose ? ", loosely" : use->seen ? ", through its alpha" : ""
++			);
++		}
++		else if (!use->choosing && use->asked != 0 && use->asked + 3 <= picture)
++		{
++			/* The answer has been there for a while. */
++			const uint8_t seen = Split_Heard(renderer, use->query);
++			if (use->trying && !seen)
++			{
++				use->level = use->trying;
++				use->next = picture;
++				FNA3D_LogInfo("Effect of %d operations: 1/%d is enough", (int32_t) cost, splitScales[use->level]);
++			}
++			else if (use->trying)
++			{
++				use->next = picture + Split_Later(use);
++			}
++			else if (Split_Between(use, picture, seen))
++			{
++				if (seen || use->told != use->turns) FNA3D_LogInfo("Effect of %d operations: 1/%d, %d pictures apart", (int32_t) cost, splitScales[use->level], use->turns);
++				use->told = use->turns;
++			}
++			else if (seen)
++			{
++				FNA3D_LogInfo("Effect of %d operations: 1/%d was seen", (int32_t) cost, splitScales[use->level]);
++				use->level -= 1;
++				use->next = use->level > 1 ? picture : picture + Split_Later(use);
++			}
++			use->asked = 0;
++			use->trying = 0;
++		}
++		/* Drawn whole, or nearly: maybe it was looked at in a bad moment. */
++		if (use->level <= 1 && !use->loose && !use->choosing && use->asked == 0 && use->next <= picture)
++		{
++			use->trying = SDL_max(use->level, 0) + 1;
++			Split_DrawSmall(renderer, effect, 0, NULL, use->early, draw, splitScales[use->trying]);
++			Split_DrawCheck(renderer, effect, use, draw, 16);
++			use->asked = picture;
++			use->askedBetween = 0;
++		}
++		if (use->level <= 0)
++		{
++			renderer->glUseProgram(effect->whole);
++			return 0;
++		}
++		between = Split_Serve(renderer, effect, use, draw, floats, cost);
++		if (use->asked == 0 && !use->choosing && use->next <= picture && (use->turns == 1 || between || use->next + 2 * SPLIT_TURNS <= picture))
++		{
++			/* Closer to each other when they were never looked at that far apart. */
++			Split_DrawCheck(renderer, effect, use, draw, between && use->turns > use->goodTurns ? 16 : 32);
++			use->asked = picture;
++			use->askedBetween = between;
++			if (between)
++			{
++				float gap[SPLIT_REGISTERS * 4];
++				for (i = 0; i < effect->registers * 4; i += 1) gap[i] = use->keys[1][i] - use->keys[0][i];
++				use->askedSpan = Split_Length(gap, effect->registers * 4);
++			}
++			use->next = picture + SPLIT_LOOK;
++		}
++		forced = use->early;
++	}
++	Split_Use(renderer, effect, &effect->programs[forced][SPLIT_LARGE], NULL);
++	Split_Issue(renderer, draw);
++	renderer->glUseProgram(effect->whole);
++	renderer->split.drawn += 1;
++	return 1;
++}
+diff --git a/src/FNA3D_SplitShader.c b/src/FNA3D_SplitShader.c
+new file mode 100644
+index 0000000..7891c60
+--- /dev/null
++++ b/src/FNA3D_SplitShader.c
+@@ -0,0 +1,916 @@
++/* Horizon port, see FNA3D_SplitShader.h */
++
++#include "FNA3D_SplitShader.h"
++
++#include <SDL.h>
++
++/* Registers: r0 to r31, the predicate, the color that comes out */
++#define REGISTERS 34
++#define PREDICATE 32
++#define COLOR 33
++#define COMPONENTS (REGISTERS * 4)
++#define MOST_STEPS 2048
++/* Up to this many operations are simply done again for every pixel */
++#define CHEAP 24
++#define CHEAP_TAIL 96	/* Of an early cut */
++#define MOST_CUTS 16	/* While looking for where to cut: the small picture has 4 */
++
++typedef uint8_t Set[COMPONENTS];
++
++typedef struct Step /* A line, or a whole loop or condition */
++{
++	const char *start, *end;
++	Set reads, writes, always;	/* What it needs, may write, certainly writes */
++	uint8_t image;			/* Reads an image, or depends on the size of a pixel */
++	uint8_t tainted;		/* Or uses something that does */
++	uint8_t soft;			/* Uses a value of the small picture */
++	uint8_t tail;			/* Uses none, but runs for every pixel all the same */
++	uint8_t small, large;
++	uint8_t cut[MOST_CUTS];		/* For each value it gives to the small picture, the component there */
++	uint8_t cutFrom[MOST_CUTS];
++	int32_t cuts;
++	int32_t cost, loops, loopRegister[4], loopCost[4], loopIn[4];
++} Step;
++
++typedef struct Text
++{
++	char *data;
++	size_t length, room;
++	uint8_t failed;
++} Text;
++
++static void Put(Text *text, const char *data, size_t length)
++{
++	char *more;
++	if (text->length + length + 1 > text->room)
++	{
++		text->room = (text->length + length + 1) * 2;
++		more = (char*) SDL_realloc(text->data, text->room);
++		if (more == NULL)
++		{
++			text->failed = 1;
++			text->length = 0;
++			return;
++		}
++		text->data = more;
++	}
++	SDL_memcpy(text->data + text->length, data, length);
++	text->length += length;
++	text->data[text->length] = '\0';
++}
++
++static void Say(Text *text, const char *words)
++{
++	Put(text, words, SDL_strlen(words));
++}
++
++static uint8_t IsName(char c)
++{
++	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
++}
++
++static uint8_t Starts(const char *at, const char *end, const char *word)
++{
++	const size_t length = SDL_strlen(word);
++	return (size_t) (end - at) >= length && SDL_strncmp(at, word, length) == 0;
++}
++
++/* "ps_r3.xy" at this place: the register and its components. Returns the end of it, or NULL if it is no register. */
++static const char* Register(const char *at, const char *end, int32_t *reg, uint8_t mask[4])
++{
++	const char *p = at + 4;
++	int32_t number = 0, i;
++
++	if (Starts(at, end, "ps_r")) *reg = 0;
++	else if (Starts(at, end, "ps_p")) *reg = PREDICATE;
++	else if (Starts(at, end, "ps_oC")) { *reg = COLOR; p += 1; }
++	else return NULL;
++	if (p >= end || *p < '0' || *p > '9') return NULL;
++	while (p < end && *p >= '0' && *p <= '9') number = number * 10 + *(p++) - '0';
++	if (number >= (*reg == 0 ? 32 : 1)) return NULL;
++	*reg += number;
++
++	mask[0] = mask[1] = mask[2] = mask[3] = 1;
++	if (p < end && *p == '.')
++	{
++		mask[0] = mask[1] = mask[2] = mask[3] = 0;
++		for (p += 1; p < end && IsName(*p); p += 1)
++		{
++			for (i = 0; i < 4 && *p != "xyzw"[i]; i += 1);
++			if (i == 4) return NULL;
++			mask[i] = 1;
++		}
++	}
++	return p;
++}
++
++/* Everything read between two places. 0 when something is not understood. */
++static uint8_t Read(const char *at, const char *end, Step *step, const Set known, int32_t *cost)
++{
++	static const char *slow[] = { "sin", "cos", "exp2", "log2", "inversesqrt", "sqrt", "pow", "normalize", "1.0 / " };
++	static const char *refused[] = { "discard", "texbem", "gl_", "vPos", "vFace", "oDepth" };
++	int32_t reg, i;
++	uint8_t mask[4];
++
++	while (at < end)
++	{
++		if (!IsName(*at)) { at += 1; continue; }
++		for (i = 0; i < SDL_arraysize(refused); i += 1) if (Starts(at, end, refused[i])) return 0;
++		for (i = 0; i < SDL_arraysize(slow); i += 1) if (Starts(at, end, slow[i])) *cost += 3;
++		if (Starts(at, end, "texture") || Starts(at, end, "dFd") || Starts(at, end, "fwidth") || Starts(at, end, "ps_s"))
++		{
++			step->image = 1;
++		}
++		if (Starts(at, end, "ps_"))
++		{
++			const char *next = Register(at, end, &reg, mask);
++			if (next != NULL)
++			{
++				for (i = 0; i < 4; i += 1) if (mask[i] && !known[reg * 4 + i]) step->reads[reg * 4 + i] = 1;
++				at = next;
++				continue;
++			}
++			/* Inputs, constants and images only */
++			if (SDL_strchr("vcsib", at[3]) == NULL && !Starts(at, end, "ps_uniforms")) return 0;
++			if (Starts(at, end, "ps_vP") || Starts(at, end, "ps_vF")) return 0;
++		}
++		while (at < end && IsName(*at)) at += 1;
++	}
++	return 1;
++}
++
++/* A block of lines up to the brace that closes it. known: what these lines already wrote for sure. */
++static const char* Block(const char *at, const char *end, Step *step, Set known, int32_t depth, int32_t loop)
++{
++	while (at < end)
++	{
++		const char *line = at, *stop = SDL_strchr(at, '\n'), *equals;
++		int32_t i, cost = 0, reg;
++		uint8_t mask[4];
++
++		if (stop == NULL || stop > end) stop = end;
++		at = stop < end ? stop + 1 : end;
++		while (line < stop && (*line == '\t' || *line == ' ')) line += 1;
++		while (stop > line && (stop[-1] == ' ' || stop[-1] == '\r')) stop -= 1;
++		if (line == stop) { if (depth == 0) return at; continue; }
++
++		if (Starts(line, stop, "}"))
++		{
++			return depth > 0 ? line : NULL;
++		}
++		else if (stop[-1] == '{')
++		{
++			const uint8_t condition = Starts(line, stop, "if (");
++			const char *inside = at;
++			int32_t turns = loop;
++			Set body, other;
++
++			if (!condition && !Starts(line, stop, "for (int rep")) return NULL;
++			if (!Read(line, stop - 1, step, known, &cost)) return NULL;
++			if (!condition)
++			{
++				/* "for (int rep1 = 0; rep1 < ps_i0.x; rep1++) {" */
++				const char *limit = SDL_strstr(line, "< ps_i");
++				if (limit == NULL || limit > stop || step->loops == SDL_arraysize(step->loopCost)) return NULL;
++				turns = step->loops;
++				step->loops += 1;
++				step->loopRegister[turns] = SDL_atoi(limit + 6);
++				step->loopIn[turns] = loop;
++			}
++			SDL_memcpy(body, known, sizeof(Set));
++			at = Block(inside, end, step, body, depth + 1, turns);
++			if (at == NULL) return NULL;
++			SDL_memcpy(other, known, sizeof(Set));
++			if (Starts(at, end, "} else {\n"))
++			{
++				at = Block(at + 9, end, step, other, depth + 1, turns);
++				if (at == NULL) return NULL;
++			}
++			if (!Starts(at, end, "}\n")) return NULL;
++			at += 2;
++			/* Only what both sides wrote, and a loop may not turn at all. */
++			if (condition) for (i = 0; i < COMPONENTS; i += 1) known[i] = body[i] && other[i];
++			if (depth == 0) return at;
++			continue;
++		}
++		else if (Starts(line, stop, "break;") || (Starts(line, stop, "if (") && Starts(stop - 10, stop, "{ break; }")))
++		{
++			/* What follows may not run in the last turn: those lines already count as uncertain, like all of a loop. */
++			if (loop < 0 || !Read(line, stop, step, known, &cost)) return NULL;
++			continue;
++		}
++
++		equals = SDL_strstr(line, " = ");
++		if (equals == NULL || equals > stop || stop[-1] != ';') return NULL;
++		if (Register(line, stop, &reg, mask) != equals) return NULL;
++		if (!Read(equals + 3, stop, step, known, &cost)) return NULL;
++		for (i = 0; i < 4; i += 1) if (mask[i])
++		{
++			step->writes[reg * 4 + i] = 1;
++			known[reg * 4 + i] = 1;
++			cost += 1;
++		}
++		if (loop >= 0) step->loopCost[loop] += cost;
++		else step->cost += cost;
++		if (depth == 0) return at;
++	}
++	return depth == 0 ? at : NULL;
++}
++
++/* The lines of a step, with the color in a variable of its own. */
++static void PutStep(Text *text, const Step *step)
++{
++	const char *at = step->start;
++	while (at < step->end)
++	{
++		const char *found = SDL_strstr(at, "ps_oC0");
++		if (found == NULL || found >= step->end) break;
++		Put(text, at, found - at);
++		Say(text, "ps_color");
++		at = found + 6;
++	}
++	Put(text, at, step->end - at);
++}
++
++/* Rewrites a simple linear-accumulation blur loop to step by ps_stride in SMALL. Returns 1 if rewritten. */
++static uint8_t PutStridedLoop(Text *text, const Step *step, int32_t accReg)
++{
++	const char *headEnd, *inc, *limitStart, *limitEnd, *bodyStart, *bodyEnd;
++	const char *line, *stepLine = NULL, *stepEq = NULL, *stepPlus = NULL;
++	int32_t stepLeft = 0, carriedCount = 0, i;
++	char accPrefix[16], stepVar[24], tail[160];
++
++	if (step->loops != 1 || accReg < 0 || accReg >= 32) return 0;
++	if (!Starts(step->start, step->end, "\tfor (int rep1 = 0; rep1 < ")) return 0;
++	headEnd = SDL_strchr(step->start, '\n');
++	if (headEnd == NULL || headEnd >= step->end) return 0;
++	inc = SDL_strstr(step->start, "; rep1++) {");
++	if (inc == NULL || inc >= headEnd) return 0;
++	limitStart = step->start + 27;
++	limitEnd = inc;
++	bodyStart = headEnd + 1;
++	bodyEnd = step->end;
++	while (bodyEnd > bodyStart && (bodyEnd[-1] == '\n' || bodyEnd[-1] == '\r')) bodyEnd -= 1;
++	if (bodyEnd - bodyStart < 2 || bodyEnd[-1] != '}' || bodyEnd[-2] != '\t') return 0;
++	bodyEnd -= 2;
++
++	/* Reject conditional or nested loops. */
++	if (SDL_strstr(bodyStart, "if (") != NULL && SDL_strstr(bodyStart, "if (") < bodyEnd) return 0;
++	if (SDL_strstr(bodyStart, "for (") != NULL && SDL_strstr(bodyStart, "for (") < bodyEnd) return 0;
++
++	/* Find the single linear step variable update: V = V + D; or V = D + V; */
++	SDL_snprintf(accPrefix, sizeof(accPrefix), "ps_r%d", accReg);
++	for (line = bodyStart; line < bodyEnd; )
++	{
++		const char *nl = SDL_strchr(line, '\n');
++		const char *stop = nl != NULL && nl < bodyEnd ? nl : bodyEnd;
++		const char *l = line;
++		const char *eq, *plus;
++		int32_t reg, len;
++		uint8_t mask[4];
++		line = nl != NULL && nl < bodyEnd ? nl + 1 : bodyEnd;
++		while (l < stop && (*l == '\t' || *l == ' ')) l += 1;
++		if (l >= stop) continue;
++		eq = SDL_strstr(l, " = ");
++		if (eq == NULL || eq >= stop || stop[-1] != ';') return 0;
++		if (Register(l, stop, &reg, mask) != eq) return 0;
++		if (reg == accReg) continue;
++		/* Only check registers that are carried into the loop (read before written in the step). */
++		{
++			uint8_t carried = 0;
++			for (i = 0; i < 4; i += 1) if (mask[i] && step->reads[reg * 4 + i]) carried = 1;
++			if (!carried) continue;
++		}
++		carriedCount += 1;
++		if (carriedCount > 1) return 0;
++		len = (int32_t) (eq - l);
++		if (len <= 0 || len >= (int32_t) sizeof(stepVar)) return 0;
++		SDL_memcpy(stepVar, l, (size_t) len);
++		stepVar[len] = '\0';
++		/* Check "V = V + D;" or "V = D + V;" */
++		plus = SDL_strstr(eq + 3, " + ");
++		if (plus == NULL || plus >= stop) return 0;
++		if (plus - (eq + 3) == len && SDL_strncmp(eq + 3, stepVar, (size_t) len) == 0)
++		{
++			stepLine = l;
++			stepEq = eq;
++			stepPlus = plus;
++			stepLeft = 1;
++		}
++		else if ((stop - 1) - (plus + 3) == len && SDL_strncmp(plus + 3, stepVar, (size_t) len) == 0)
++		{
++			stepLine = l;
++			stepEq = eq;
++			stepPlus = plus;
++			stepLeft = 0;
++		}
++		else
++		{
++			return 0;
++		}
++	}
++	if (stepLine == NULL) return 0;
++
++	/* Emit strided loop */
++	Put(text, step->start, inc - step->start);
++	Say(text, "; rep1 += int(ps_stride)) {\n");
++	Put(text, bodyStart, stepLine - bodyStart);
++	Put(text, stepLine, (stepEq + 3) - stepLine);
++	if (stepLeft)
++	{
++		Put(text, stepEq + 3, (stepPlus + 3) - (stepEq + 3));
++		Say(text, "((");
++		{
++			const char *nl = SDL_strchr(stepLine, '\n');
++			const char *stop = nl != NULL && nl < bodyEnd ? nl : bodyEnd;
++			Put(text, stepPlus + 3, (stop - 1) - (stepPlus + 3));
++			Say(text, ") * ps_stride);\n");
++			Put(text, nl != NULL && nl < bodyEnd ? nl + 1 : bodyEnd, step->end - (nl != NULL && nl < bodyEnd ? nl + 1 : bodyEnd));
++		}
++	}
++	else
++	{
++		const char *nl = SDL_strchr(stepLine, '\n');
++		const char *stop = nl != NULL && nl < bodyEnd ? nl : bodyEnd;
++		Say(text, "((");
++		Put(text, stepEq + 3, stepPlus - (stepEq + 3));
++		Say(text, ") * ps_stride)");
++		Put(text, stepPlus, stop - stepPlus);
++		Say(text, "\n");
++		Put(text, nl != NULL && nl < bodyEnd ? nl + 1 : bodyEnd, step->end - (nl != NULL && nl < bodyEnd ? nl + 1 : bodyEnd));
++	}
++	SDL_snprintf(
++		tail,
++		sizeof(tail),
++		"\tif (ps_stride > 1.5) %s *= float(%.*s) / float((%.*s + int(ps_stride) - 1) / int(ps_stride));\n",
++		accPrefix,
++		(int) (limitEnd - limitStart), limitStart,
++		(int) (limitEnd - limitStart), limitStart
++	);
++	Say(text, tail);
++	return 1;
++}
++
++static void PutCuts(Text *text, const Step *step, uint8_t reads)
++{
++	int32_t i;
++	char line[64], name[16];
++	for (i = 0; i < step->cuts; i += 1)
++	{
++		const int32_t reg = step->cutFrom[i] / 4;
++		const char part = "xyzw"[step->cutFrom[i] % 4], in = "xyzw"[step->cut[i]];
++		if (reg == COLOR) SDL_strlcpy(name, "ps_color", sizeof(name));
++		else SDL_snprintf(name, sizeof(name), "ps_r%d", reg);
++		if (reads) SDL_snprintf(line, sizeof(line), "\t%s.%c = ps_cut.%c;\n", name, part, in);
++		else SDL_snprintf(line, sizeof(line), "\tps_cut.%c = %s.%c;\n", in, name, part);
++		Say(text, line);
++	}
++}
++
++static void PutVariables(Text *text, const char *header)
++{
++	/* Both parts are functions with registers of their own. */
++	char name[24];
++	int32_t i;
++	for (i = 0; i < 32; i += 1)
++	{
++		SDL_snprintf(name, sizeof(name), "\nvec4 ps_r%d;", i);
++		if (SDL_strstr(header, name) != NULL)
++		{
++			SDL_snprintf(name, sizeof(name), "\tvec4 ps_r%d;\n", i);
++			Say(text, name);
++		}
++	}
++	if (SDL_strstr(header, "\nbvec4 ps_p0;") != NULL) Say(text, "\tbvec4 ps_p0;\n");
++	Say(text, "\tvec4 ps_color = vec4(0.0, 0.0, 0.0, 0.0);\n");
++}
++
++/* The step that gave a value its present state, seen from another step. -1 when nothing did. */
++static int32_t Origin(const Step *steps, int32_t from, int32_t component)
++{
++	for (from -= 1; from >= 0; from -= 1) if (steps[from].writes[component]) break;
++	return from;
++}
++
++static int32_t StepCost(const Step *step)
++{
++	int32_t i, cost = step->cost;
++	for (i = 0; i < step->loops; i += 1) cost += step->loopCost[i] * 4;
++	return cost;
++}
++
++/* How often a loop turns when the program says it itself: "const ivec4 ps_i0 = ivec4(100, 0, 0, 0);". -1: a setting of the effect. */
++static int32_t Turns(const char *source, int32_t reg)
++{
++	char line[48];
++	const char *at;
++	SDL_snprintf(line, sizeof(line), "\nconst ivec4 ps_i%d = ivec4(", reg);
++	at = SDL_strstr(source, line);
++	return at != NULL ? SDL_atoi(at + SDL_strlen(line)) : -1;
++}
++
++/* All that is needed for this step, itself included. */
++static int32_t Mark(const Step *steps, int32_t step, uint8_t *marks)
++{
++	int32_t i, from, cost;
++	if (step < 0 || marks[step]) return 0;
++	marks[step] = 1;
++	cost = StepCost(&steps[step]);
++	for (i = 0; i < COMPONENTS; i += 1) if (steps[step].reads[i])
++	{
++		from = Origin(steps, step, i);
++		cost += Mark(steps, from, marks);
++	}
++	return cost;
++}
++
++/* A step that reads images, or the end of the program, needs this value. */
++static uint8_t Want(Step *steps, int32_t reader, int32_t component, int32_t *cuts)
++{
++	static uint8_t marks[MOST_STEPS];
++	const int32_t from = Origin(steps, reader, component);
++	int32_t i;
++	Step *step;
++
++	if (from < 0 || steps[from].tainted) return 1;
++	step = &steps[from];
++	if (step->tail)
++	{
++		if (step->large) return 1;
++		step->large = 1;
++		for (i = 0; i < COMPONENTS; i += 1) if (step->reads[i] && !Want(steps, from, i, cuts)) return 0;
++		return 1;
++	}
++	SDL_memset(marks, 0, sizeof(marks));
++	if (Mark(steps, from, marks) <= CHEAP)
++	{
++		for (i = 0; i <= from; i += 1) if (marks[i]) steps[i].large = 1;
++		return 1;
++	}
++	for (i = 0; i < step->cuts; i += 1) if (step->cutFrom[i] == component) return 1;
++	if (step->cuts == MOST_CUTS || component / 4 == PREDICATE) return 0;
++	step->cutFrom[step->cuts] = (uint8_t) component;
++	step->cut[step->cuts] = (uint8_t) *cuts;
++	step->cuts += 1;
++	*cuts += 1;
++	for (i = 0; i <= from; i += 1) if (marks[i]) steps[i].small = 1;
++	return 1;
++}
++
++/* Decides what each part does. Returns how many values go through the small picture, or -1. */
++static int32_t Plan(Step *steps, int32_t count)
++{
++	int32_t cuts = 0, i, j, k;
++	for (i = 0; i < count; i += 1)
++	{
++		steps[i].small = steps[i].soft = 0;
++		steps[i].large = steps[i].tainted;
++		steps[i].cuts = 0;
++	}
++	for (i = 0; i < count; i += 1) if (steps[i].tainted) for (j = 0; j < COMPONENTS; j += 1)
++	{
++		if (steps[i].reads[j] && !Want(steps, i, j, &cuts)) return -1;
++	}
++	for (i = 0; i < 4; i += 1) if (!Want(steps, count, COLOR * 4 + i, &cuts)) return -1;
++	for (i = 0; i < count; i += 1) if (steps[i].large)
++	{
++		for (j = 0; j < COMPONENTS; j += 1) if (steps[i].reads[j])
++		{
++			const int32_t from = Origin(steps, i, j);
++			if (from < 0) continue;
++			steps[i].soft |= steps[from].large && steps[from].soft;
++			for (k = 0; k < steps[from].cuts; k += 1) if (steps[from].cutFrom[k] == j) steps[i].soft = 1;
++		}
++		/* An image is read at an exact place: nothing soft may choose it. */
++		if (steps[i].image && steps[i].soft) return -1;
++	}
++	return cuts;
++}
++
++/* All that follows the loops runs for every pixel, except what brings the values down to the 4 of the small picture. */
++static int32_t PlanEarly(Step *steps, int32_t count)
++{
++	static uint8_t before[MOST_STEPS];
++	int32_t i, cuts, cost = 0, found = 0;
++
++	SDL_memset(before, 0, sizeof(before));
++	for (i = 0; i < count; i += 1) if (!steps[i].tainted && steps[i].loops > 0) Mark(steps, i, before);
++	for (i = 0; i < count; i += 1) found += steps[i].tail = !steps[i].tainted && !before[i];
++	if (found == 0) return -1;
++
++	cuts = Plan(steps, count);
++	while (cuts > 4)
++	{
++		int32_t best = -1, least = cuts;
++		for (i = 0; i < count; i += 1) if (steps[i].tail)
++		{
++			int32_t with;
++			steps[i].tail = 0;
++			with = Plan(steps, count);
++			steps[i].tail = 1;
++			if (with >= 0 && with < least)
++			{
++				least = with;
++				best = i;
++			}
++		}
++		if (best < 0) return -1;
++		steps[best].tail = 0;
++		cuts = Plan(steps, count);
++	}
++	for (i = 0; i < count; i += 1) if (steps[i].large && steps[i].tail) cost += StepCost(&steps[i]);
++	return cost <= CHEAP_TAIL ? cuts : -1;
++}
++
++uint8_t SplitShader_Create(const char *source, uint8_t early, SplitShader *result)
++{
++	static const char *start = "\nvoid main()\n{\n";
++	static const char *read =
++		"\tvec4 ps_cut = texture2D(ps_small, (gl_FragCoord.xy - ps_view.xy) * ps_view.zw);\n"
++		"\tif (ps_turn > 0.0) ps_cut = mix(ps_cut, texture2D(ps_later, (gl_FragCoord.xy - ps_view.xy) * ps_view.zw), ps_turn);\n";
++	const char *body = SDL_strstr(source, start), *at, *end;
++	Text parts = {0}, small = {0}, large = {0}, check = {0};
++	Step *steps;
++	Set live;
++	int32_t count = 0, cuts, i, j;
++	uint8_t good = 0;
++
++	SDL_zerop(result);
++	if (body == NULL || SDL_strstr(source, "\nvoid ps_") != NULL || SDL_strstr(source, "TEXM3X3SPEC") != NULL) return 0;
++	at = body + SDL_strlen(start);
++	end = source + SDL_strlen(source);
++	while (end > at && end[-1] != '}') end -= 1;
++	if (end == at) return 0;
++	end -= 1;
++
++	steps = (Step*) SDL_calloc(MOST_STEPS, sizeof(Step));
++	if (steps == NULL) return 0;
++
++	while (at < end)
++	{
++		Step *step = &steps[count];
++		if (count == MOST_STEPS - 1) goto done;
++		step->start = at;
++		at = Block(at, end, step, step->always, 0, -1);
++		if (at == NULL) goto done;
++		step->end = at;
++		count += 1;
++	}
++
++	/* What a condition or a loop may leave as it was comes from before, if anybody needs it. */
++	SDL_memset(live, 0, sizeof(Set));
++	for (i = 0; i < 4; i += 1) live[COLOR * 4 + i] = 1;
++	for (i = count - 1; i >= 0; i -= 1) for (j = 0; j < COMPONENTS; j += 1)
++	{
++		if (live[j] && steps[i].writes[j] && !steps[i].always[j]) steps[i].reads[j] = 1;
++		if (steps[i].always[j]) live[j] = 0;
++		if (steps[i].reads[j]) live[j] = 1;
++	}
++
++	for (i = 0; i < count; i += 1)
++	{
++		steps[i].tainted = steps[i].image;
++		for (j = 0; j < COMPONENTS && !steps[i].tainted; j += 1) if (steps[i].reads[j])
++		{
++			const int32_t from = Origin(steps, i, j);
++			steps[i].tainted = from >= 0 && steps[from].tainted;
++		}
++	}
++	cuts = early ? PlanEarly(steps, count) : Plan(steps, count);
++	if ((cuts <= 0 || cuts > 4) && !early)
++	{
++		/* Blur loops read an image in a loop and blend with the full-resolution image and mask.
++		 * Let the loop itself run in the small picture while non-loop texture reads stay full size.
++		 * Pass 0: all non-loop texture reads stay tainted. Pass 1: also allow texture reads that feed a loop.
++		 */
++		int32_t pass;
++		for (pass = 0; pass < 2 && (cuts <= 0 || cuts > 4); pass += 1)
++		{
++			uint8_t hasLoopImage = 0, usedByLoop[MOST_STEPS];
++			SDL_memset(usedByLoop, 0, sizeof(usedByLoop));
++			if (pass == 1)
++			{
++				for (i = 0; i < count; i += 1) if (steps[i].image && steps[i].loops > 0) Mark(steps, i, usedByLoop);
++			}
++			for (i = 0; i < count; i += 1)
++			{
++				steps[i].tail = 0;
++				steps[i].tainted = steps[i].image && steps[i].loops == 0 && !usedByLoop[i];
++				for (j = 0; j < COMPONENTS && !steps[i].tainted; j += 1) if (steps[i].reads[j])
++				{
++					const int32_t from = Origin(steps, i, j);
++					steps[i].tainted = from >= 0 && steps[from].tainted;
++				}
++			}
++			cuts = Plan(steps, count);
++			if (cuts > 4)
++			{
++				cuts = PlanEarly(steps, count);
++			}
++			if (cuts > 0 && cuts <= 4)
++			{
++				for (i = 0; i < count; i += 1) if (steps[i].small && steps[i].image && steps[i].loops > 0) hasLoopImage = 1;
++				if (hasLoopImage) result->readsImage = 1;
++				else cuts = -1;
++			}
++		}
++	}
++	if (cuts <= 0 || cuts > 4) goto done;
++
++	for (i = 0; i < count; i += 1) if (steps[i].small)
++	{
++		const int32_t first = result->loops;
++		result->cost += steps[i].cost;
++		for (j = 0; j < steps[i].loops; j += 1)
++		{
++			if (result->loops == SPLIT_LOOPS) goto done;
++			result->loopRegister[result->loops] = steps[i].loopRegister[j];
++			result->loopCost[result->loops] = steps[i].loopCost[j] + (result->readsImage ? 32 : 0);
++			result->loopTurns[result->loops] = Turns(source, steps[i].loopRegister[j]);
++			result->loopIn[result->loops] = steps[i].loopIn[j] >= 0 ? first + steps[i].loopIn[j] : -1;
++			result->loops += 1;
++		}
++	}
++
++	Put(&parts, source, body + 1 - source);
++	Say(&parts, "uniform sampler2D ps_small;\nuniform sampler2D ps_later;\nuniform float ps_turn;\nuniform vec4 ps_view;\nuniform vec4 ps_look;\nuniform float ps_many;\nuniform float ps_loose;\n\nvec4 ps_long()\n{\n\tvec4 ps_cut = vec4(0.0, 0.0, 0.0, 0.0);\n");
++	PutVariables(&parts, source);
++	for (i = 0; i < count; i += 1) if (steps[i].small)
++	{
++		PutStep(&parts, &steps[i]);
++		PutCuts(&parts, &steps[i], 0);
++	}
++	Say(&parts, "\treturn ps_cut;\n}\n\n");
++	if (parts.failed) goto done;
++
++	if (result->readsImage && result->loops == 1)
++	{
++		int32_t loopStep = -1, accReg = -1;
++		for (i = 0; i < count; i += 1) if (steps[i].small && steps[i].loops == 1) loopStep = i;
++		if (loopStep >= 0 && steps[loopStep].cuts == 4)
++		{
++			accReg = steps[loopStep].cutFrom[0] / 4;
++			for (i = 1; i < 4; i += 1) if (steps[loopStep].cutFrom[i] / 4 != accReg) accReg = -1;
++		}
++		if (loopStep >= 0 && accReg >= 0)
++		{
++			Text strided = {0};
++			Put(&strided, source, body + 1 - source);
++			Say(&strided, "uniform sampler2D ps_small;\nuniform sampler2D ps_later;\nuniform float ps_turn;\nuniform vec4 ps_view;\nuniform vec4 ps_look;\nuniform float ps_many;\nuniform float ps_loose;\nuniform float ps_stride;\n\nvec4 ps_long()\n{\n\tvec4 ps_cut = vec4(0.0, 0.0, 0.0, 0.0);\n");
++			PutVariables(&strided, source);
++			for (i = 0; i < count; i += 1) if (steps[i].small)
++			{
++				if (i == loopStep)
++				{
++					if (!PutStridedLoop(&strided, &steps[i], accReg)) { strided.failed = 1; break; }
++				}
++				else
++				{
++					PutStep(&strided, &steps[i]);
++				}
++				PutCuts(&strided, &steps[i], 0);
++			}
++			Say(&strided, "\treturn ps_cut;\n}\n\nvoid main()\n{\n\tps_oC0 = ps_long();\n}\n");
++			if (!strided.failed)
++			{
++				small = strided;
++				result->strided = 1;
++			}
++			else
++			{
++				SDL_free(strided.data);
++			}
++		}
++	}
++	if (small.data == NULL)
++	{
++		Say(&small, parts.data);
++		Say(&small, "void main()\n{\n\tps_oC0 = ps_long();\n}\n");
++	}
++
++	Say(&parts, "vec4 ps_rest(vec4 ps_cut)\n{\n");
++	PutVariables(&parts, source);
++	for (i = 0; i < count; i += 1)
++	{
++		if (steps[i].large) PutStep(&parts, &steps[i]);
++		PutCuts(&parts, &steps[i], 1);
++	}
++	Say(&parts, "\treturn ps_color;\n}\n\n");
++	if (parts.failed) goto done;
++
++	/* Where nothing was drawn in the small picture it holds a huge number, and a trace of it is enough to do the whole work here. */
++	Say(&large, parts.data);
++	Say(&large, "void main()\n{\n");
++	Say(&large, read);
++	Say(&large, result->readsImage
++		? "\tif (!all(lessThan(abs(ps_cut), vec4(10000.0, 10000.0, 10000.0, 10000.0)))) ps_cut = ps_long();\n\tps_oC0 = ps_rest(ps_cut);\n}\n"
++		: "\tif (!all(lessThan(abs(ps_cut), vec4(99.0, 99.0, 99.0, 99.0)))) ps_cut = ps_long();\n\tps_oC0 = ps_rest(ps_cut);\n}\n");
++
++	Say(&check, parts.data);
++	Say(&check, "void main()\n{\n");
++	/* The places move from one cell to the next, so that a thin line (an horizon) meets some of them. */
++	Say(&check, "\tvec2 ps_cell = floor(gl_FragCoord.xy);\n"
++		"\tps_cell = mod(ps_cell + ps_look.xy + 12.0 * floor(ps_cell / ps_look.z).yx, ps_look.z);\n"
++		"\tif (ps_cell.x >= 4.0 || ps_cell.y >= 4.0) discard;\n\telse\n\t{\n");
++	Say(&check, read);
++	Say(&check, result->readsImage
++		? "\tif (!all(lessThan(abs(ps_cut), vec4(10000.0, 10000.0, 10000.0, 10000.0)))) discard;\n"
++		: "\tif (!all(lessThan(abs(ps_cut), vec4(99.0, 99.0, 99.0, 99.0)))) discard;\n");
++	Say(&check, "\tvec4 ps_whole = ps_rest(ps_long());\n\tvec4 ps_soft = ps_rest(ps_cut);\n\tvec4 ps_gap = ps_whole - ps_soft;\n"
++		/* Loose: 4 pixels together, because an edge that moves by a part of a pixel changes a whole one. */
++		"\tif (ps_loose > 0.0)\n\t{\n\tvec2 ps_side = 0.5 - mod(floor(gl_FragCoord.xy), 2.0);\n"
++		"\tps_gap += ps_side.x * dFdx(ps_gap) + ps_side.y * dFdy(ps_gap);\n\t}\n"
++		"\tps_gap = abs(ps_gap);\n"
++		"\tif (ps_many > 0.0) ps_gap.xyz *= clamp(ps_many * max(ps_whole.w, ps_soft.w), 0.0, 1.0);\n"
++		"\tif (all(lessThan(ps_gap, vec4(ps_look.w, ps_look.w, ps_look.w, ps_look.w)))) discard;\n\t}\n"
++		"\tps_oC0 = vec4(1.0, 1.0, 1.0, 1.0);\n}\n");
++	good = !small.failed && !large.failed && !check.failed;
++
++done:
++	SDL_free(steps);
++	SDL_free(parts.data);
++	result->small = small.data;
++	result->large = large.data;
++	result->check = check.data;
++	if (!good) SplitShader_Free(result);
++	return good;
++}
++
++void SplitShader_Free(SplitShader *result)
++{
++	SDL_free(result->small);
++	SDL_free(result->large);
++	SDL_free(result->check);
++	SDL_zerop(result);
++}
++
++typedef struct Piece
++{
++	const char *at;
++	int32_t length;
++} Piece;
++
++/* One line against a form where each capital letter after a % is a name, the same everywhere. */
++static uint8_t Fits(const char **at, const char *form, Piece names[26])
++{
++	const char *p = *at;
++	while (*p == '\t' || *p == ' ') p += 1;
++	for (; *form != '\0'; form += 1)
++	{
++		Piece *name;
++		const char *start = p;
++		if (*form != '%')
++		{
++			if (*(p++) != *form) return 0;
++			continue;
++		}
++		form += 1;
++		name = &names[*form - 'A'];
++		while (IsName(*p) || *p == '.') p += 1;
++		if (p == start) return 0;
++		if (name->at == NULL)
++		{
++			name->at = start;
++			name->length = (int32_t) (p - start);
++		}
++		else if (name->length != p - start || SDL_strncmp(name->at, start, p - start) != 0) return 0;
++	}
++	if (*p != '\n') return 0;
++	*at = p + 1;
++	return 1;
++}
++
++/* "ps_c3.zz", a constant written in the source, with the same component everywhere. */
++static uint8_t Written(const char *source, const Piece *name, float *value)
++{
++	const char *dot = SDL_strchr(name->at, '.'), *found;
++	char line[48];
++	int32_t i, part = 0;
++	if (dot == NULL || dot >= name->at + name->length - 1 || dot - name->at > 12) return 0;
++	for (i = 1; dot + i < name->at + name->length; i += 1) if (dot[i] != dot[1]) return 0;
++	SDL_snprintf(line, sizeof(line), "\nconst vec4 %.*s = vec4(", (int) (dot - name->at), name->at);
++	found = SDL_strstr(source, line);
++	if (found == NULL) return 0;
++	found += SDL_strlen(line);
++	while (part < 4 && "xyzw"[part] != dot[1]) part += 1;
++	if (part == 4) return 0;
++	for (i = 0; i < part; i += 1)
++	{
++		found = SDL_strchr(found, ',');
++		if (found == NULL) return 0;
++		found += 1;
++	}
++	*value = (float) SDL_atof(found);
++	return 1;
++}
++
++/* The reads of the loop are also more or less spread out by chance, which one place cannot show: it moves that much more instead.
++ * Measured by tests/split/Blur.cs, the same for every distance. It stays closer to the pixel than the four reads are to it, so the average is right.
++ */
++#define GRAIN 1.167f
++
++char* SplitShader_FewReads(const char *source, FewReads *result)
++{
++	/* X and Y: two random numbers, each made from the one before. */
++	static const char *forms[] = {
++		"for (int %A = 0; %A < %N; %A++) {",
++		"%Y = (%X * %K) + %B;", "%Y = fract(%Y);", "%W = %Y + %H;",
++		"%Y = (%Y * %K) + %B;", "%X = fract(%Y);", "%Y = %X + %H;",
++		"%T = %P * %R;", "%C = (%T * %D) + %V;", "%S = texture2D(%I, %C);", "%M = %M + %S;", "}"
++	};
++	const char *begin = SDL_strstr(source, "\nvoid main()\n{\n"), *loop, *at, *end;
++	const char *where = SDL_strstr(source, "\tfor (int rep");
++	Piece n[26];
++	Step inside, after;
++	Text text = {0};
++	Set known;
++	char line[640], name[16];
++	const char *dot;
++	float half, spread, mixed;
++	int32_t i, turns = 0;
++	#define NAME(letter) n[letter - 'A'].length, n[letter - 'A'].at
++
++	if (begin == NULL || where == NULL || where < begin || SDL_strstr(source, "\nvoid ps_") != NULL) return NULL;
++	SDL_zeroa(n);
++	loop = at = where;
++	for (i = 0; i < SDL_arraysize(forms); i += 1) if (!Fits(&at, forms[i], n)) return NULL;
++
++	/* The two numbers go from -0.5 to 0.5, in the order they were made or not. */
++	if (!Written(source, &n['H' - 'A'], &half) || half != -0.5f) return NULL;
++	if (!Written(source, &n['K' - 'A'], &mixed) || mixed < 100.0f) return NULL;
++	if (!Written(source, &n['D' - 'A'], &spread) || spread <= 0.0f) return NULL;
++	if (!Starts(n['V' - 'A'].at, end = source + SDL_strlen(source), "ps_v") || !Starts(n['I' - 'A'].at, end, "ps_s")) return NULL;
++	dot = SDL_strchr(n['W' - 'A'].at, '.');
++	if (n['W' - 'A'].length != n['Y' - 'A'].length || dot == NULL || n['P' - 'A'].length != n['W' - 'A'].length + 1) return NULL;
++	i = (int32_t) (dot - n['W' - 'A'].at) + 1;
++	if (i + 1 != n['W' - 'A'].length || SDL_strncmp(n['W' - 'A'].at, n['Y' - 'A'].at, i) != 0 || SDL_strncmp(n['W' - 'A'].at, n['P' - 'A'].at, i) != 0) return NULL;
++	{
++		const char w = n['W' - 'A'].at[i], y = n['Y' - 'A'].at[i], *p = n['P' - 'A'].at + i;
++		if (w == y || !((p[0] == w && p[1] == y) || (p[0] == y && p[1] == w))) return NULL;
++	}
++	/* The distance: one component of a constant that the effect is given */
++	dot = SDL_strchr(n['R' - 'A'].at, '.');
++	if (!Starts(n['R' - 'A'].at, end, "ps_c") || dot == NULL || n['R' - 'A'].at + n['R' - 'A'].length != dot + 3 || dot[1] != dot[2]) return NULL;
++	SDL_snprintf(line, sizeof(line), "\n#define %.*s ps_uniforms_vec4[", (int) (dot - n['R' - 'A'].at), n['R' - 'A'].at);
++	if (SDL_strstr(source, line) == NULL) return NULL;
++	for (i = 0; i < 4 && "xyzw"[i] != dot[1]; i += 1);
++	if (i == 4) return NULL;
++	result->part = i;
++	result->reg = SDL_atoi(n['R' - 'A'].at + 4);
++	result->times = spread * 0.5f;
++	result->image = SDL_atoi(n['I' - 'A'].at + 4);
++	/* How many times: written in the source too */
++	dot = SDL_strchr(n['N' - 'A'].at, '.');
++	if (dot == NULL || n['N' - 'A'].at + n['N' - 'A'].length != dot + 2 || dot[1] != 'x') return NULL;
++	SDL_snprintf(line, sizeof(line), "\nconst ivec4 %.*s = ivec4(", (int) (dot - n['N' - 'A'].at), n['N' - 'A'].at);
++	where = SDL_strstr(source, line);
++	if (where != NULL) turns = SDL_atoi(where + SDL_strlen(line));
++	if (turns <= 6) return NULL;
++
++	/* Nobody may want what the loop leaves, except the sum. */
++	SDL_zero(inside);
++	SDL_zero(after);
++	SDL_zeroa(known);
++	while (end > at && end[-1] != '}') end -= 1;
++	end -= 1;
++	if (Block(loop, end, &inside, known, 0, -1) != at) return NULL;
++	for (where = at; where < end;)
++	{
++		where = Block(where, end, &after, after.always, 0, -1);
++		if (where == NULL) return NULL;
++	}
++	SDL_snprintf(name, sizeof(name), "%.*s", NAME('M'));
++	i = SDL_atoi(name + 4);
++	if (SDL_strchr(name, '.') != NULL || !Starts(name, name + 5, "ps_r") || i < 0 || i > 31) return NULL;
++	SDL_memset(inside.writes + i * 4, 0, 4);
++	for (i = 0; i < COMPONENTS; i += 1) if (inside.writes[i] && after.reads[i]) return NULL;
++
++	Put(&text, source, loop - source);
++	SDL_snprintf(line, sizeof(line),
++		"\t{\n"
++		"\tvec2 ps_place;\n"
++		"\tps_place.x = fract((%.*s * %.*s) + %.*s);\n"
++		"\tps_place.y = fract((ps_place.x * %.*s) + %.*s);\n"
++		"\tps_place = %.*s + (ps_place - 0.5) * (%.*s * %f);\n"
++		"\tvec2 ps_far = vec2(%.*s * %f);\n",
++		NAME('X'), NAME('K'), NAME('B'), NAME('K'), NAME('B'),
++		NAME('V'), NAME('R'), spread * GRAIN / SDL_sqrtf((float) turns),
++		n['R' - 'A'].length - 1, n['R' - 'A'].at, spread * 0.25f
++	);
++	Say(&text, line);
++	SDL_snprintf(line, sizeof(line),
++		"\t%.*s += (texture2D(%.*s, ps_place + ps_far) + texture2D(%.*s, ps_place - ps_far) +\n"
++		"\t\ttexture2D(%.*s, ps_place + vec2(ps_far.x, -ps_far.y)) + texture2D(%.*s, ps_place + vec2(-ps_far.x, ps_far.y))) * %f;\n"
++		"\t}\n",
++		NAME('M'), NAME('I'), NAME('I'), NAME('I'), NAME('I'), turns / 4.0f
++	);
++	Say(&text, line);
++	Say(&text, at);
++	#undef NAME
++	if (text.failed)
++	{
++		SDL_free(text.data);
++		return NULL;
++	}
++	return text.data;
++}
+diff --git a/src/FNA3D_SplitShader.h b/src/FNA3D_SplitShader.h
+new file mode 100644
+index 0000000..2a984a9
+--- /dev/null
++++ b/src/FNA3D_SplitShader.h
+@@ -0,0 +1,55 @@
++/* Horizon port: cuts a translated pixel shader in two.
++ *
++ * Fog, clouds and water are often computed by a long formula that reads no image:
++ * thousands of operations for every pixel of the screen, for something soft. That
++ * part can be computed in a smaller picture and enlarged. What reads images (masks,
++ * edges, the game itself) still runs for every pixel.
++ */
++
++#ifndef FNA3D_SPLITSHADER_H
++#define FNA3D_SPLITSHADER_H
++
++#include <stdint.h>
++
++#define SPLIT_LOOPS 16
++
++typedef struct SplitShader
++{
++	char *small;	/* The long part alone, into a small picture */
++	char *large;	/* The rest, which reads the small picture */
++	char *check;	/* Draws something where the two differ too much */
++
++	/* Operations saved for each pixel: once, then for each turn of the loops.
++	 * A loop turns as often as a register of integers says, or as the program itself (loopTurns, or -1), and again in each turn of the one it is in (loopIn, or -1). */
++	int32_t cost;
++	int32_t loops;
++	int32_t loopRegister[SPLIT_LOOPS];
++	int32_t loopCost[SPLIT_LOOPS];
++	int32_t loopTurns[SPLIT_LOOPS];
++	int32_t loopIn[SPLIT_LOOPS];
++	uint8_t readsImage;
++	uint8_t strided;
++} SplitShader;
++
++/* The source has to come from the GLSL profiles of MojoShader. Returns 0 if there is nothing to gain or any doubt.
++ * Early: only what comes before the last loop is in the small picture, and the short end of the formula runs for every pixel.
++ * It costs more, but a formula that jumps from a value to another there (fract, step) keeps its sharp edges.
++ */
++uint8_t SplitShader_Create(const char *source, uint8_t early, SplitShader *result);
++void SplitShader_Free(SplitShader *result);
++
++/* Blur made of random places: the average of many reads around a pixel, up to a distance that is a constant of the effect.
++ * Under one pixel of the image, four reads give that average exactly: between two pixels an image changes in a straight line.
++ * What stays of the grain comes from one random place, as far from the pixel as the average of all of them would be.
++ * Returns the source with the loop replaced, to be freed with SDL_free, or NULL if there is no such loop.
++ */
++typedef struct FewReads
++{
++	int32_t reg, part;	/* The constant that holds the distance */
++	float times;		/* What it is multiplied by */
++	int32_t image;		/* The image that is read */
++} FewReads;
++
++char* SplitShader_FewReads(const char *source, FewReads *result);
++
++#endif
