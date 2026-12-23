@@ -1,0 +1,6 @@
+- Name: CelesteNX
+  Version: 1.0.0
+  DLL: CelesteNX.dll
+  Dependencies:
+    - Name: Everest
+      Version: 1.0.0
