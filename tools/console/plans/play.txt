@@ -1,0 +1,14 @@
+play StrawberryJam2021/0-Lobbies/1-Beginner - 1 16
+play StrawberryJam2021/0-Lobbies/2-Intermediate - 1 16
+play StrawberryJam2021/0-Lobbies/3-Advanced - 1 16
+play StrawberryJam2021/0-Lobbies/4-Expert - 1 16
+play StrawberryJam2021/0-Lobbies/5-Grandmaster - 1 16
+play StrawberryJam2021/1-Beginner/coffe - 3 5
+play StrawberryJam2021/5-Grandmaster/ZZ-HeartSide f3_01-Hydro 1 10
+play StrawberryJam2021/4-Expert/powerav a-2 2 7
+play StrawberryJam2021/5-Grandmaster/xlibiza a-06 2 7
+play StrawberryJam2021/2-Intermediate/Ice b-03 2 5
+play StrawberryJam2021/3-Advanced/Citrea a-5 2 5
+play StrawberryJam2021/3-Advanced/Vamp Vamp_9 2 5
+play StrawberryJam2021/4-Expert/RedBoule b_04 2 5
+play StrawberryJam2021/3-Advanced/BlueXans 4 2 5
