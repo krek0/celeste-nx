@@ -1,0 +1,60 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build-app:
+    strategy:
+      matrix:
+        include:
+          - os: ubuntu-latest
+            rid: linux-x64
+            artifact: celeste-nx-app-linux-x64
+          - os: windows-latest
+            rid: win-x64
+            artifact: celeste-nx-app-win-x64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - name: Publish Celeste NX desktop app (${{ matrix.rid }})
+        run: >
+          dotnet publish app/CelesteNX.App.csproj
+          -c Release -r ${{ matrix.rid }} --self-contained
+          -o dist/${{ matrix.artifact }}
+      - name: Copy notices
+        shell: bash
+        run: cp THIRD_PARTY.md dist/${{ matrix.artifact }}/THIRD_PARTY.md
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: dist/${{ matrix.artifact }}
+
+  build-manager:
+    runs-on: ubuntu-latest
+    container:
+      image: devkitpro/devkita64@sha256:1fc388c3a0d34bd2045a6dadcb1020e069d5f876a187fd705de14b4440c00282
+    env:
+      DEVKITPRO: /opt/devkitpro
+    steps:
+      - uses: actions/checkout@v4
+      - name: Ensure python3 and CA certificates
+        run: |
+          if ! command -v python3 >/dev/null || [ ! -f /etc/ssl/certs/ca-certificates.crt ]; then
+            apt-get update && apt-get install -y --no-install-recommends python3 ca-certificates
+          fi
+      - name: Build Celeste NX Manager (.nro)
+        run: PATH="/opt/devkitpro/devkitA64/bin:/opt/devkitpro/tools/bin:$PATH" python3 manager/build.py --raw --output dist/manager
+      - uses: actions/upload-artifact@v4
+        with:
+          name: celeste-nx-manager
+          path: |
+            dist/manager/celeste-nx-manager.nro
+            dist/manager/celeste-nx-manager.nacp
