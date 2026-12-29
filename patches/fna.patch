@@ -517,10 +517,10 @@ index 15c3384bed45616dd442db8722259dbec4f04fc6..a486fd41804035fdc34e0d4803303c37
  				if (toDispose != IntPtr.Zero)
  				{
 diff --git a/src/Graphics/SpriteBatch.cs b/src/Graphics/SpriteBatch.cs
-index 0a0dffb92eb7dc43f6c585f8a367bb43600a8742..82b019dffc6ced29ace3b59b8a2a1afd7f6eaa34 100644
+index 0a0dffb92eb7dc43f6c585f8a367bb43600a8742..f7970b76248742ccdb517196e23d31a75b8171b7 100644
 --- a/src/Graphics/SpriteBatch.cs
 +++ b/src/Graphics/SpriteBatch.cs
-@@ -97,6 +97,49 @@ namespace Microsoft.Xna.Framework.Graphics
+@@ -97,6 +97,59 @@ namespace Microsoft.Xna.Framework.Graphics
  		private VertexPositionColorTexture4[] vertexInfo;
  		private Texture2D[] textureInfo;
  
@@ -541,6 +541,16 @@ index 0a0dffb92eb7dc43f6c585f8a367bb43600a8742..82b019dffc6ced29ace3b59b8a2a1afd
 +		 * since a vertex shader may move them.
 +		 */
 +		public static bool CullOffscreen;
++
++		/* Cached view-space culling parameters for the currently active Begin/End pass. */
++		private float cullScaleX, cullScaleY;
++		private bool cullViewValid;
++		private int cullViewW, cullViewH;
++		private float cullMinX, cullMinY, cullMaxX, cullMaxY;
++
++		public static SpriteBatch ActiveCullBatchEXT;
++		public static float ActiveMinXEXT, ActiveMinYEXT, ActiveMaxXEXT, ActiveMaxYEXT;
++		public static Action<SpriteBatch, bool, float, float, float, float> OnCullViewChangedEXT;
 +
 +		/* Images that wait in a batch were not given to the graphics chip yet: before
 +		 * unloading what was not drawn, they count as drawn in this picture.
@@ -570,7 +580,7 @@ index 0a0dffb92eb7dc43f6c585f8a367bb43600a8742..82b019dffc6ced29ace3b59b8a2a1afd
  		// Default SpriteBatch Effect
  		private Effect spriteEffect;
  		private IntPtr spriteMatrixTransform;
-@@ -156,6 +199,11 @@ namespace Microsoft.Xna.Framework.Graphics
+@@ -156,6 +209,11 @@ namespace Microsoft.Xna.Framework.Graphics
  
  			vertexInfo = new VertexPositionColorTexture4[MAX_SPRITES];
  			textureInfo = new Texture2D[MAX_SPRITES];
@@ -582,7 +592,7 @@ index 0a0dffb92eb7dc43f6c585f8a367bb43600a8742..82b019dffc6ced29ace3b59b8a2a1afd
  			spriteInfos = new SpriteInfo[MAX_SPRITES];
  			sortedSpriteInfos = new IntPtr[MAX_SPRITES];
  			vertexBuffer = new DynamicVertexBuffer(
-@@ -184,6 +232,50 @@ namespace Microsoft.Xna.Framework.Graphics
+@@ -184,6 +242,50 @@ namespace Microsoft.Xna.Framework.Graphics
  			supportsNoOverwrite = FNA3D.FNA3D_SupportsNoOverwrite(
  				GraphicsDevice.GLDevice
  			) == 1;
@@ -633,7 +643,7 @@ index 0a0dffb92eb7dc43f6c585f8a367bb43600a8742..82b019dffc6ced29ace3b59b8a2a1afd
  		}
  
  		#endregion
-@@ -291,6 +383,7 @@ namespace Microsoft.Xna.Framework.Graphics
+@@ -291,6 +393,7 @@ namespace Microsoft.Xna.Framework.Graphics
  			beginCalled = true;
  
  			this.sortMode = sortMode;
@@ -641,7 +651,70 @@ index 0a0dffb92eb7dc43f6c585f8a367bb43600a8742..82b019dffc6ced29ace3b59b8a2a1afd
  
  			this.blendState = blendState ?? BlendState.AlphaBlend;
  			this.samplerState = samplerState ?? SamplerState.LinearClamp;
-@@ -418,51 +511,7 @@ namespace Microsoft.Xna.Framework.Graphics
+@@ -299,6 +402,49 @@ namespace Microsoft.Xna.Framework.Graphics
+ 
+ 			customEffect = effect;
+ 			this.transformMatrix = transformMatrix;
++			cullScaleX = Math.Abs(transformMatrix.M11) + Math.Abs(transformMatrix.M21);
++			cullScaleY = Math.Abs(transformMatrix.M12) + Math.Abs(transformMatrix.M22);
++			cullViewValid = false;
++			if (	effect == null &&
++				GraphicsDevice != null &&
++				transformMatrix.M14 == 0.0f &&
++				transformMatrix.M24 == 0.0f &&
++				transformMatrix.M44 == 1.0f	)
++			{
++				float a = transformMatrix.M11, b = transformMatrix.M21;
++				float c = transformMatrix.M12, d = transformMatrix.M22;
++				float det = a * d - b * c;
++				if (Math.Abs(det) >= 1e-6f)
++				{
++					Viewport view = GraphicsDevice.Viewport;
++					float inv = 1.0f / det;
++					float tx = transformMatrix.M41, ty = transformMatrix.M42;
++					float x0 = (d * (-tx) - b * (-ty)) * inv;
++					float y0 = (-c * (-tx) + a * (-ty)) * inv;
++					float dxW = d * view.Width * inv, dyW = -c * view.Width * inv;
++					float dxH = -b * view.Height * inv, dyH = a * view.Height * inv;
++					float x1 = x0 + dxW, y1 = y0 + dyW;
++					float x2 = x0 + dxH, y2 = y0 + dyH;
++					float x3 = x1 + dxH, y3 = y1 + dyH;
++					cullViewW = view.Width;
++					cullViewH = view.Height;
++					cullMinX = Math.Min(Math.Min(x0, x1), Math.Min(x2, x3)) - 8.0f;
++					cullMaxX = Math.Max(Math.Max(x0, x1), Math.Max(x2, x3)) + 8.0f;
++					cullMinY = Math.Min(Math.Min(y0, y1), Math.Min(y2, y3)) - 8.0f;
++					cullMaxY = Math.Max(Math.Max(y0, y1), Math.Max(y2, y3)) + 8.0f;
++					cullViewValid = true;
++					ActiveCullBatchEXT = this;
++					ActiveMinXEXT = cullMinX;
++					ActiveMinYEXT = cullMinY;
++					ActiveMaxXEXT = cullMaxX;
++					ActiveMaxYEXT = cullMaxY;
++					OnCullViewChangedEXT?.Invoke(this, true, cullMinX, cullMinY, cullMaxX, cullMaxY);
++				}
++			}
++			if (!cullViewValid)
++			{
++				OnCullViewChangedEXT?.Invoke(this, false, 0.0f, 0.0f, 0.0f, 0.0f);
++			}
+ 
+ 			if (sortMode == SpriteSortMode.Immediate)
+ 			{
+@@ -321,6 +467,12 @@ namespace Microsoft.Xna.Framework.Graphics
+ 				);
+ 			}
+ 			beginCalled = false;
++			cullViewValid = false;
++			if (ActiveCullBatchEXT == this)
++			{
++				ActiveCullBatchEXT = null;
++			}
++			OnCullViewChangedEXT?.Invoke(this, false, 0.0f, 0.0f, 0.0f, 0.0f);
+ 
+ 			if (sortMode != SpriteSortMode.Immediate)
+ 			{
+@@ -418,51 +570,7 @@ namespace Microsoft.Xna.Framework.Graphics
  			float layerDepth
  		) {
  			CheckBegin("Draw");
@@ -694,7 +767,7 @@ index 0a0dffb92eb7dc43f6c585f8a367bb43600a8742..82b019dffc6ced29ace3b59b8a2a1afd
  		}
  
  		public void Draw(
-@@ -477,49 +526,7 @@ namespace Microsoft.Xna.Framework.Graphics
+@@ -477,49 +585,7 @@ namespace Microsoft.Xna.Framework.Graphics
  			float layerDepth
  		) {
  			CheckBegin("Draw");
@@ -745,10 +818,63 @@ index 0a0dffb92eb7dc43f6c585f8a367bb43600a8742..82b019dffc6ced29ace3b59b8a2a1afd
  		}
  
  		public void Draw(
-@@ -1053,6 +1060,230 @@ namespace Microsoft.Xna.Framework.Graphics
+@@ -1053,6 +1119,283 @@ namespace Microsoft.Xna.Framework.Graphics
  
  		#region Private Methods
  
++		/* World-space AABB of the current view, with a conservative margin, when CullOffscreen is active. */
++		public static bool TryGetViewBoundsEXT(
++			SpriteBatch batch,
++			out float minX,
++			out float minY,
++			out float maxX,
++			out float maxY
++		) {
++			if (	batch == null ||
++				!CullOffscreen ||
++				!batch.beginCalled ||
++				batch.customEffect != null ||
++				batch.GraphicsDevice == null ||
++				batch.transformMatrix.M14 != 0.0f ||
++				batch.transformMatrix.M24 != 0.0f ||
++				batch.transformMatrix.M44 != 1.0f	)
++			{
++				minX = minY = maxX = maxY = 0.0f;
++				return false;
++			}
++			Viewport view = batch.GraphicsDevice.Viewport;
++			if (batch.cullViewValid && batch.cullViewW == view.Width && batch.cullViewH == view.Height)
++			{
++				minX = batch.cullMinX;
++				minY = batch.cullMinY;
++				maxX = batch.cullMaxX;
++				maxY = batch.cullMaxY;
++				return true;
++			}
++			float a = batch.transformMatrix.M11, b = batch.transformMatrix.M21;
++			float c = batch.transformMatrix.M12, d = batch.transformMatrix.M22;
++			float tx = batch.transformMatrix.M41, ty = batch.transformMatrix.M42;
++			float det = a * d - b * c;
++			if (Math.Abs(det) < 1e-6f)
++			{
++				minX = minY = maxX = maxY = 0.0f;
++				return false;
++			}
++			float inv = 1.0f / det;
++			float x0 = (d * (-tx) - b * (-ty)) * inv;
++			float y0 = (-c * (-tx) + a * (-ty)) * inv;
++			float dxW = d * view.Width * inv, dyW = -c * view.Width * inv;
++			float dxH = -b * view.Height * inv, dyH = a * view.Height * inv;
++			float x1 = x0 + dxW, y1 = y0 + dyW;
++			float x2 = x0 + dxH, y2 = y0 + dyH;
++			float x3 = x1 + dxH, y3 = y1 + dyH;
++			minX = Math.Min(Math.Min(x0, x1), Math.Min(x2, x3)) - 8.0f;
++			maxX = Math.Max(Math.Max(x0, x1), Math.Max(x2, x3)) + 8.0f;
++			minY = Math.Min(Math.Min(y0, y1), Math.Min(y2, y3)) - 8.0f;
++			maxY = Math.Max(Math.Max(y0, y1), Math.Max(y2, y3)) + 8.0f;
++			return true;
++		}
++
 +		/* Whether every sprite inside this area would be skipped by CullOffscreen. */
 +		public static bool MissesViewEXT(SpriteBatch batch, float x, float y, float width, float height)
 +		{
@@ -807,13 +933,13 @@ index 0a0dffb92eb7dc43f6c585f8a367bb43600a8742..82b019dffc6ced29ace3b59b8a2a1afd
 +				);
 +				Viewport view = GraphicsDevice.Viewport;
 +				float center = position.X * transformMatrix.M11 + position.Y * transformMatrix.M21 + transformMatrix.M41;
-+				float extent = reach * (Math.Abs(transformMatrix.M11) + Math.Abs(transformMatrix.M21)) + 4.0f;
++				float extent = reach * cullScaleX + 4.0f;
 +				if (center + extent < 0.0f || center - extent > view.Width)
 +				{
 +					return;
 +				}
 +				center = position.X * transformMatrix.M12 + position.Y * transformMatrix.M22 + transformMatrix.M42;
-+				extent = reach * (Math.Abs(transformMatrix.M12) + Math.Abs(transformMatrix.M22)) + 4.0f;
++				extent = reach * cullScaleY + 4.0f;
 +				if (center + extent < 0.0f || center - extent > view.Height)
 +				{
 +					return;
@@ -976,7 +1102,7 @@ index 0a0dffb92eb7dc43f6c585f8a367bb43600a8742..82b019dffc6ced29ace3b59b8a2a1afd
  		private unsafe void PushSprite(
  			Texture2D texture,
  			float sourceX,
-@@ -1071,6 +1302,28 @@ namespace Microsoft.Xna.Framework.Graphics
+@@ -1071,6 +1414,28 @@ namespace Microsoft.Xna.Framework.Graphics
  			float depth,
  			byte effects
  		) {
@@ -1005,7 +1131,7 @@ index 0a0dffb92eb7dc43f6c585f8a367bb43600a8742..82b019dffc6ced29ace3b59b8a2a1afd
  			if (numSprites >= vertexInfo.Length)
  			{
  				if (vertexInfo.Length >= MAX_ARRAYSIZE)
-@@ -1093,6 +1346,10 @@ namespace Microsoft.Xna.Framework.Graphics
+@@ -1093,6 +1458,10 @@ namespace Microsoft.Xna.Framework.Graphics
  					int newMax = Math.Min(vertexInfo.Length * 2, MAX_ARRAYSIZE);
  					Array.Resize(ref vertexInfo, newMax);
  					Array.Resize(ref textureInfo, newMax);
@@ -1016,7 +1142,7 @@ index 0a0dffb92eb7dc43f6c585f8a367bb43600a8742..82b019dffc6ced29ace3b59b8a2a1afd
  					Array.Resize(ref spriteInfos, newMax);
  					Array.Resize(ref sortedSpriteInfos, newMax);
  				}
-@@ -1147,6 +1404,32 @@ namespace Microsoft.Xna.Framework.Graphics
+@@ -1147,6 +1516,32 @@ namespace Microsoft.Xna.Framework.Graphics
  				}
  				DrawPrimitives(texture, offset, 1);
  			}
@@ -1049,7 +1175,7 @@ index 0a0dffb92eb7dc43f6c585f8a367bb43600a8742..82b019dffc6ced29ace3b59b8a2a1afd
  			else if (sortMode == SpriteSortMode.Deferred)
  			{
  				fixed (VertexPositionColorTexture4* sprite = &vertexInfo[numSprites])
-@@ -1171,7 +1454,9 @@ namespace Microsoft.Xna.Framework.Graphics
+@@ -1171,7 +1566,9 @@ namespace Microsoft.Xna.Framework.Graphics
  					);
  				}
  
@@ -1060,7 +1186,7 @@ index 0a0dffb92eb7dc43f6c585f8a367bb43600a8742..82b019dffc6ced29ace3b59b8a2a1afd
  				numSprites += 1;
  			}
  			else
-@@ -1196,7 +1481,9 @@ namespace Microsoft.Xna.Framework.Graphics
+@@ -1196,7 +1593,9 @@ namespace Microsoft.Xna.Framework.Graphics
  					spriteInfo->effects = effects;
  				}
  
@@ -1071,7 +1197,7 @@ index 0a0dffb92eb7dc43f6c585f8a367bb43600a8742..82b019dffc6ced29ace3b59b8a2a1afd
  				numSprites += 1;
  			}
  		}
-@@ -1211,6 +1498,35 @@ namespace Microsoft.Xna.Framework.Graphics
+@@ -1211,6 +1610,35 @@ namespace Microsoft.Xna.Framework.Graphics
  				return;
  			}
  
@@ -1107,7 +1233,7 @@ index 0a0dffb92eb7dc43f6c585f8a367bb43600a8742..82b019dffc6ced29ace3b59b8a2a1afd
  			if (sortMode != SpriteSortMode.Deferred)
  			{
  				IComparer<IntPtr> comparer;
-@@ -1266,6 +1582,19 @@ namespace Microsoft.Xna.Framework.Graphics
+@@ -1266,6 +1694,19 @@ namespace Microsoft.Xna.Framework.Graphics
  				}}}
  			}
  
@@ -1127,7 +1253,7 @@ index 0a0dffb92eb7dc43f6c585f8a367bb43600a8742..82b019dffc6ced29ace3b59b8a2a1afd
  			int arrayOffset = 0;
  		nextbatch:
  			int batchSize = Math.Min(numSprites, MAX_SPRITES);
-@@ -1273,17 +1602,62 @@ namespace Microsoft.Xna.Framework.Graphics
+@@ -1273,17 +1714,62 @@ namespace Microsoft.Xna.Framework.Graphics
  			int offset = 0;
  
  			Texture2D curTexture = textureInfo[arrayOffset];
@@ -1192,7 +1318,7 @@ index 0a0dffb92eb7dc43f6c585f8a367bb43600a8742..82b019dffc6ced29ace3b59b8a2a1afd
  
  			if (numSprites > MAX_SPRITES)
  			{
-@@ -1292,6 +1666,372 @@ namespace Microsoft.Xna.Framework.Graphics
+@@ -1292,6 +1778,372 @@ namespace Microsoft.Xna.Framework.Graphics
  				goto nextbatch;
  			}
  			numSprites = 0;
@@ -1565,7 +1691,7 @@ index 0a0dffb92eb7dc43f6c585f8a367bb43600a8742..82b019dffc6ced29ace3b59b8a2a1afd
  		}
  
  		private unsafe int UpdateVertexBuffer(int start, int count)
-@@ -1310,6 +2050,21 @@ namespace Microsoft.Xna.Framework.Graphics
+@@ -1310,6 +2162,21 @@ namespace Microsoft.Xna.Framework.Graphics
  				options = SetDataOptions.NoOverwrite;
  			}
  
@@ -1587,7 +1713,7 @@ index 0a0dffb92eb7dc43f6c585f8a367bb43600a8742..82b019dffc6ced29ace3b59b8a2a1afd
  			fixed (VertexPositionColorTexture4* p = &vertexInfo[start])
  			{
  				/* We use Discard here because the last batch
-@@ -1558,6 +2313,21 @@ namespace Microsoft.Xna.Framework.Graphics
+@@ -1558,6 +2425,21 @@ namespace Microsoft.Xna.Framework.Graphics
  
  		#endregion
  

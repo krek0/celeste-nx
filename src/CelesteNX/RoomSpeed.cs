@@ -38,6 +38,7 @@ internal static class RoomSpeed {
     private static readonly ChipChooser chip = new();
     private static readonly Dictionary<string, (int Step, double Share, int Chip)> known = new(StringComparer.Ordinal);
     private static string room = "";
+    private static LevelData? lastLevelData;
     private static long updateTicks, drawTicks, start, last, longest, longestWork, pictureWork;
     private static int updates, draws, look, loads, load;
     private static bool missing, learned, longReload;
@@ -89,6 +90,8 @@ internal static class RoomSpeed {
     }
 
     private static void Draw(On.Monocle.Engine.orig_RenderCore orig, Engine self) {
+        if (Engine.Scene is Level current && !ReferenceEquals(current.Session.LevelData, lastLevelData))
+            EnterRoom(current, Stopwatch.GetTimestamp());
         long before = Running();
         orig(self);
         before = Running() - before;
@@ -116,15 +119,7 @@ internal static class RoomSpeed {
         chip.Highest = handheld ? ChipChooser.Steps.Length - 1 : 0;
         chooser.Lowest = !handheld || ChipChooser.Steps[chip.Step].Memory != 0 ? 1 : 0;
         string here = level.Session.Area.SID + "/" + level.Session.Level;
-        if (here != room) {
-            Leave();
-            room = here; longReload = false;
-            (int step, double share, int chips) = known.GetValueOrDefault(here);
-            (int, int) from = (Step, ChipStep);
-            chip.Enter(chips); chooser.Enter(step, share);
-            if ((Step, ChipStep) != from) Ask();
-            return;
-        }
+        if (here != room) { EnterRoom(level, now); return; }
         double seconds = (now - start) / (double) Stopwatch.Frequency;
         // One update and one drawing. The longest picture goes with the updates that it holds.
         double rest = 1 - longestWork / (double) Math.Max(1, updateTicks + drawTicks), kept = (draws - 1) / (double) draws;
@@ -138,6 +133,24 @@ internal static class RoomSpeed {
             if (processorNow != 0 && CelesteSpeed(Processor) != processorNow || chipNow != 0 && CelesteSpeed(Chip) != chipNow || CelesteSpeed(Memory) < WantedMemory) Ask();
         }
         if (chooser.Look(seconds, work, picture) | changed) { Changes++; Ask(); }
+    }
+
+    private static void EnterRoom(Level level, long now) {
+        lastLevelData = level.Session.LevelData;
+        if (Held || !NxModule.Options.FasterInHeavyRooms) return;
+        string here = level.Session.Area.SID + "/" + level.Session.Level;
+        if (here == room) return;
+        bool handheld = CelesteHandheld() != 0;
+        chip.Highest = handheld ? ChipChooser.Steps.Length - 1 : 0;
+        Leave();
+        room = here; longReload = false;
+        (int step, double share, int chips) = known.GetValueOrDefault(here);
+        (int, int) from = (Step, ChipStep);
+        chip.Enter(chips);
+        chooser.Lowest = !handheld || ChipChooser.Steps[chip.Step].Memory != 0 ? 1 : 0;
+        chooser.Enter(step, share);
+        if ((Step, ChipStep) != from) Ask();
+        Forget(now);
     }
 
     private static void Leave() {
@@ -176,6 +189,7 @@ internal static class RoomSpeed {
         if (from is Level) {
             Leave();
             room = "";
+            lastLevelData = null;
             Usual();
             if (learned) {
                 learned = false;

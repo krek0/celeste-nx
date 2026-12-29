@@ -78,7 +78,7 @@ internal sealed class SpeedChooser {
         return Go(shareMeasured ? Math.Min(Needed(Lowest, heaviest), Step - 1) : Step - 1, true);
     }
 
-    private const int Settling = 3;
+    private const int Settling = 2;
 
     private bool Go(int step, bool learn) {
         stepBefore = Step; workBefore = recent;

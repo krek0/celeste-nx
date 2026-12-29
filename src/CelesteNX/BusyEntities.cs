@@ -3,6 +3,8 @@ using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using Celeste;
 using Celeste.Mod;
+using Microsoft.Xna.Framework;
+using Microsoft.Xna.Framework.Graphics;
 using Mono.Cecil.Cil;
 using Monocle;
 using MonoMod.Cil;
@@ -21,10 +23,20 @@ namespace CelesteNX;
 internal static class BusyEntities {
     private const BindingFlags Any = BindingFlags.Instance | BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic;
 
-    // vitmod, XaphanHelper and FrostHelper wrap the call for one entity, for example to change the time or the colors during that call only.
+    // vitmod, XaphanHelper, FrostHelper and SkinModHelperPlus wrap the call for one entity (e.g. time, color, or tracking which entity spawns particles).
     // XaphanHelper changes what a Lookout draws, which has a sprite.
-    private static readonly Loop updates = new(0, "update", nameof(Entity.Update), ["Update"], ["vitmod", "XaphanHelper", "FrostTempleHelper"]),
+    private static readonly Loop updates = new(0, "update", nameof(Entity.Update), ["Update"], ["vitmod", "XaphanHelper", "FrostTempleHelper", "SkinModHelperPlus"]),
         renders = new(2, "draw", nameof(Entity.Render), ["Render", "RenderOnly", "RenderOnlyFullMatch", "RenderExcept"], ["XaphanHelper", "FrostTempleHelper"]);
+    private delegate bool TryViewBounds(SpriteBatch batch, out float minX, out float minY, out float maxX, out float maxY);
+    private static TryViewBounds? viewBounds;
+    private static readonly Type? decalImageType = typeof(Decal).GetNestedType("DecalImage", Any);
+    private static readonly FieldInfo? compCullImagesField = typeof(Entity).Assembly.GetType("Celeste.Mod.Helpers.ComponentMethods")?.GetField("CullImages", Any);
+    private static readonly FieldInfo? compCulledField = typeof(Entity).Assembly.GetType("Celeste.Mod.Helpers.ComponentMethods")?.GetField("CulledComponents", Any);
+    private static readonly FieldInfo? compCheckedField = typeof(Entity).Assembly.GetType("Celeste.Mod.Helpers.ComponentMethods")?.GetField("CheckedComponents", Any);
+    private static readonly ConditionalWeakTable<MethodBase, string>? legacyHookAssemblies =
+        typeof(Entity).Assembly.GetType("Celeste.Mod.Helpers.LegacyMonoMod.LegacyHook")?.GetField("HookAssemblies", Any)?.GetValue(null) as ConditionalWeakTable<MethodBase, string>;
+    private static MethodBase? decalRender, decalImageRender, imageRender, spikesRender, hangingLampRender;
+    private static bool canCullDecals, canCullImages, canCullSpikes, canCullLamps;
     private static bool loaded;
     private static Hook? before, after, tagged;
 
@@ -32,6 +44,10 @@ internal static class BusyEntities {
     [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "PreUpdate")] private static extern ref Action<Entity>? PreUpdate(Entity entity);
     [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "PostUpdate")] private static extern ref Action<Entity>? PostUpdate(Entity entity);
     [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "_marks")] private static extern ref byte Marks(Entity entity);
+    [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "parallax")] private static extern ref bool DecalParallax(Decal decal);
+    [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "scale")] private static extern ref Vector2 DecalScale(Decal decal);
+    [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "textures")] private static extern ref List<MTexture> DecalTextures(Decal decal);
+    [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "frame")] private static extern ref float DecalFrame(Decal decal);
 
     /// <summary>Call it when all mods are loaded.</summary>
     public static void Load() {
@@ -44,6 +60,12 @@ internal static class BusyEntities {
             return;
         }
         loaded = true;
+        viewBounds = typeof(SpriteBatch).GetMethod("TryGetViewBoundsEXT")?.CreateDelegate<TryViewBounds>();
+        decalRender = typeof(Decal).GetMethod(nameof(Entity.Render), Any, []);
+        decalImageRender = decalImageType?.GetMethod(nameof(Component.Render), Any, []);
+        imageRender = typeof(Image).GetMethod(nameof(Component.Render), Any, []);
+        spikesRender = typeof(Spikes).GetMethod(nameof(Entity.Render), Any, []);
+        hangingLampRender = typeof(HangingLamp).GetMethod(nameof(Entity.Render), Any, []);
         Type? nearby = typeof(Entity).Assembly.GetType("Celeste.Mod.Helpers.Nearby");
         var update = nearby?.GetMethod("BeginUpdate", Any, [typeof(List<Entity>)])?.CreateDelegate<Action<List<Entity>>>();
         if (update != null) updates.ReadAhead = (list, _) => update(list);
@@ -57,6 +79,7 @@ internal static class BusyEntities {
         DetourManager.ILHookApplied += Changed;
         DetourManager.ILHookUndone += Changed;
         updates.Start(); renders.Start();
+        LookCull();
     }
 
     public static void Unload() {
@@ -72,10 +95,65 @@ internal static class BusyEntities {
     }
 
     /// <summary>Do not keep the entities of a scene that is over.</summary>
-    public static void Forget() { updates.Forget(); renders.Forget(); }
+    public static void Forget() { updates.Forget(); renders.Forget(); LightingCull.LogAndReset(); TriggerCheck.Forget(); }
 
-    private static void Detoured(DetourInfo info) { updates.Changed(info.Method.Method); renders.Changed(info.Method.Method); }
-    private static void Changed(ILHookInfo info) { updates.Changed(info.Method.Method); renders.Changed(info.Method.Method); }
+    private static void Detoured(DetourInfo info) { updates.Changed(info.Method.Method); renders.Changed(info.Method.Method); CullChanged(info.Method.Method); }
+    private static void Changed(ILHookInfo info) { updates.Changed(info.Method.Method); renders.Changed(info.Method.Method); CullChanged(info.Method.Method); }
+
+    private static void CullChanged(MethodBase hooked) {
+        if (hooked == decalRender || hooked == decalImageRender || hooked == imageRender || hooked == spikesRender || hooked == hangingLampRender) LookCull();
+    }
+
+    private static readonly HashSet<string> cullRenderKnown = ["XaphanHelper", "FrostTempleHelper"];
+    private static readonly HashSet<string> cullDecalImageKnown = ["JungleHelper"];
+    private static readonly HashSet<string> cullImageKnown = ["SkinModHelperPlus"];
+    private static readonly HashSet<string> cullSpikesKnown = [];
+    private static readonly HashSet<string> cullLampsKnown = [];
+    private static bool cullLogged;
+
+    private static void LookCull() {
+        SortedSet<string> Unknown(MethodBase? m, HashSet<string> allowed) {
+            SortedSet<string> bad = [];
+            if (m == null) { bad.Add("missing"); return bad; }
+            MethodDetourInfo info = DetourManager.GetDetourInfo(m);
+            foreach (DetourInfo det in info.Detours) {
+                string name = det.Entry.Module.Assembly.GetName().Name ?? "?";
+                if (legacyHookAssemblies != null && legacyHookAssemblies.TryGetValue(det.Entry, out string? realName)) name = realName;
+                else if (name == "MonoMod.Utils" && det.Config?.Id is { Length: > 0 } id) name = id;
+                if (!allowed.Contains(name) && det.Entry.Module.Assembly != typeof(BusyEntities).Assembly) bad.Add($"{name} ({m.DeclaringType?.Name}.{m.Name})");
+            }
+            foreach (ILHookInfo il in info.ILHooks) {
+                string name = il.ManipulatorMethod.Module.Assembly.GetName().Name ?? "?";
+                if (name == "MonoMod.Utils" && il.Config?.Id is { Length: > 0 } id) name = id;
+                if (!allowed.Contains(name) && il.ManipulatorMethod.Module.Assembly != typeof(BusyEntities).Assembly) bad.Add($"{name} ({m.DeclaringType?.Name}.{m.Name})");
+            }
+            return bad;
+        }
+        SortedSet<string> badDecal = Unknown(decalRender, cullRenderKnown);
+        foreach (string s in Unknown(decalImageRender, cullDecalImageKnown)) badDecal.Add(s);
+        SortedSet<string> badImage = Unknown(imageRender, cullImageKnown);
+        SortedSet<string> badSpikes = Unknown(spikesRender, cullSpikesKnown);
+        foreach (string s in badImage) badSpikes.Add(s);
+        SortedSet<string> badLamps = Unknown(hangingLampRender, cullLampsKnown);
+        foreach (string s in badImage) badLamps.Add(s);
+        bool d = viewBounds != null && badDecal.Count == 0;
+        bool i = viewBounds != null && badImage.Count == 0;
+        bool sp = viewBounds != null && badSpikes.Count == 0;
+        bool lm = viewBounds != null && badLamps.Count == 0;
+        if (!cullLogged || d != canCullDecals || i != canCullImages || sp != canCullSpikes || lm != canCullLamps) {
+            cullLogged = true;
+            string whyD = d ? "on" : viewBounds == null ? "off (no TryGetViewBoundsEXT)" : $"off ({string.Join(", ", badDecal)})";
+            string whyI = i ? "on" : viewBounds == null ? "off (no TryGetViewBoundsEXT)" : $"off ({string.Join(", ", badImage)})";
+            string whyS = sp ? "on" : viewBounds == null ? "off (no TryGetViewBoundsEXT)" : $"off ({string.Join(", ", badSpikes)})";
+            string whyL = lm ? "on" : viewBounds == null ? "off (no TryGetViewBoundsEXT)" : $"off ({string.Join(", ", badLamps)})";
+            Logger.Info("CelesteNX", $"Off-screen entity render cull: decals={whyD}, images={whyI}, spikes={whyS}, lamps={whyL}");
+        }
+        canCullDecals = d;
+        canCullImages = i;
+        canCullSpikes = sp;
+        canCullLamps = lm;
+        compCullImagesField?.SetValue(null, i);
+    }
 
     private static void Added(On.Monocle.ComponentList.orig_Add_Component orig, ComponentList self, Component component) {
         updates.Touch(self.Entity); renders.Touch(self.Entity);
@@ -93,10 +171,10 @@ internal static class BusyEntities {
     }
 
     private static List<Entity> Updated(List<Entity> entities) => updates.Busy(entities, true);
-    private static List<Entity> DrawnMost(List<Entity> entities) => renders.Busy(entities, true);
+    private static List<Entity> DrawnMost(List<Entity> entities) => renders.BusyDrawn(entities);
     private static List<Entity> DrawnFew(List<Entity> entities, int tags) => renders.Few(entities, tags);
 
-    private struct Seen { public Entity? Entity; public int Tags; public bool Idle; }
+    private struct Seen { public Entity? Entity; public int Tags; public bool Idle; public byte Cull; }
 
     private sealed class Loop(int shift, string verb, string method, string[] loops, HashSet<string> known) {
         private readonly Dictionary<Type, bool> entityTypes = [], componentTypes = [];
@@ -104,19 +182,22 @@ internal static class BusyEntities {
         private readonly byte known1 = (byte) (1 << shift), idle1 = (byte) (2 << shift);
         // A loop inside another one must not change the list that the outer one goes through.
         private readonly List<Entity>[] lists = [[], [], [], []];
+        private readonly List<Entity>[] visibleLists = [[], [], [], []];
         private readonly HashSet<MethodBase> bodies = [], empty = [];
         private readonly List<ILHook> hooks = [];
         private List<Entity>? source, busy;
         // The list as it was the last time, and what was found then
         private Seen[] seen = [], other = [];
         private int seenCount;
-        // The tags of the busy ones, and those with some tag as they were asked for
+        // The tags and off-screen cull kind (0=none, 1=Decal, 2=pure Image/Sprite) of the busy ones
         private int[] tags = [];
+        private byte[] culls = [];
         private readonly Dictionary<int, List<Entity>> withTags = [];
         // Something changed in these: look at them again, and not at all the others.
         private readonly List<Entity> touched = [];
         private const int Many = 32, Checked = 8;
-        private int sourceVersion, next, uses, sorts, total, left, check;
+        private int sourceVersion, next, visibleNext, uses, sorts, total, left, check;
+        private long culledDraws, checkedDraws;
         private bool enabled, changed;
         public Action<List<Entity>, bool>? ReadAhead;
 
@@ -140,17 +221,28 @@ internal static class BusyEntities {
         }
 
         public void Forget() {
-            if (uses > 1000) Logger.Info("CelesteNX", $"{total - left} of {total} entities had nothing to {verb}, sorted {sorts} times for {uses} uses");
-            source = busy = null; uses = sorts = 0;
+            if (uses > 200) {
+                string compStats = "";
+                if (verb == "draw" && compCheckedField?.GetValue(null) is long chk and > 0 && compCulledField?.GetValue(null) is long cul) {
+                    compStats = $", component images culled {cul} of {chk}";
+                    compCheckedField.SetValue(null, 0L); compCulledField.SetValue(null, 0L);
+                }
+                Logger.Info("CelesteNX", $"{total - left} of {total} entities had nothing to {verb}, sorted {sorts} times for {uses} uses" + (checkedDraws > 0 ? $", culled {culledDraws} of {checkedDraws} off-screen" : "") + compStats);
+            }
+            source = busy = null; uses = sorts = 0; culledDraws = checkedDraws = 0;
             foreach (List<Entity> list in lists) list.Clear();
-            seen = []; other = []; seenCount = 0; tags = []; withTags.Clear(); touched.Clear();
+            foreach (List<Entity> list in visibleLists) list.Clear();
+            seen = []; other = []; seenCount = 0; tags = []; culls = []; withTags.Clear(); touched.Clear();
         }
 
         public void Touch(Entity? entity) {
             if (entity == null) return;
             ref byte marks = ref Marks(entity);
-            // A busy one stays busy, and one which was never seen will be.
-            if ((marks & idle1) == 0) return;
+            if ((marks & idle1) == 0) {
+                // Adding a component to a non-idle draw entity may invalidate its off-screen cull classification.
+                if (verb == "draw" && (marks & known1) != 0) Again(entity);
+                return;
+            }
             marks &= (byte) ~(known1 | idle1);
             Again(entity);
         }
@@ -204,6 +296,102 @@ internal static class BusyEntities {
             return entities;
         }
 
+        public List<Entity> BusyDrawn(List<Entity> entities) {
+            if (!Ready(entities)) {
+                ReadAhead?.Invoke(entities, true);
+                return entities;
+            }
+            List<Entity> list = busy!;
+            if (!Rooms.Cull || (!canCullDecals && !canCullImages && !canCullSpikes && !canCullLamps) || viewBounds == null || Draw.SpriteBatch == null
+                || !viewBounds(Draw.SpriteBatch, out float minX, out float minY, out float maxX, out float maxY)) {
+                ReadAhead?.Invoke(list, true);
+                return list;
+            }
+            List<Entity> filtered = visibleLists[visibleNext++ & 3];
+            Span<Entity> src = CollectionsMarshal.AsSpan(list);
+            CollectionsMarshal.SetCount(filtered, src.Length);
+            Span<Entity> dst = CollectionsMarshal.AsSpan(filtered);
+            byte[] kinds = culls;
+            int outCount = 0;
+            for (int i = 0; i < src.Length; i++) {
+                Entity e = src[i];
+                byte kind = kinds[i];
+                if (kind == 1 && canCullDecals) {
+                    checkedDraws++;
+                    if (DecalOffscreen(Unsafe.As<Decal>(e), minX, minY, maxX, maxY)) { culledDraws++; continue; }
+                } else if (kind == 2 && canCullImages) {
+                    checkedDraws++;
+                    if (ImagesOffscreen(e, minX, minY, maxX, maxY)) { culledDraws++; continue; }
+                } else if (kind == 3 && canCullSpikes) {
+                    checkedDraws++;
+                    if (SpikeOffscreen(e, minX, minY, maxX, maxY)) { culledDraws++; continue; }
+                } else if (kind == 4 && canCullLamps) {
+                    checkedDraws++;
+                    if (LampOffscreen(Unsafe.As<HangingLamp>(e), minX, minY, maxX, maxY)) { culledDraws++; continue; }
+                }
+                dst[outCount++] = e;
+            }
+            CollectionsMarshal.SetCount(filtered, outCount);
+            ReadAhead?.Invoke(filtered, true);
+            return filtered;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static bool LampOffscreen(HangingLamp lamp, float minX, float minY, float maxX, float maxY) {
+            float x = lamp.Position.X, y = lamp.Position.Y;
+            return x + 40f < minX || x - 40f > maxX || y + lamp.Length + 40f < minY || y - 40f > maxY;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static bool SpikeOffscreen(Entity entity, float minX, float minY, float maxX, float maxY) {
+            if (entity.Collider is not Hitbox hb || hb.Entity != entity) return false;
+            float ex = entity.Position.X, ey = entity.Position.Y;
+            float hx = ex + hb.Position.X, hy = ey + hb.Position.Y;
+            float hw = hb.Width, hh = hb.Height;
+            float x0 = (ex < hx ? ex : hx) - 24f;
+            float y0 = (ey < hy ? ey : hy) - 24f;
+            float x1 = (ex > hx ? ex : hx) + hw + 24f;
+            float y1 = (ey > hy ? ey : hy) + hh + 24f;
+            return x1 < minX || x0 > maxX || y1 < minY || y0 > maxY;
+        }
+
+        private static bool DecalOffscreen(Decal decal, float minX, float minY, float maxX, float maxY) {
+            if (DecalParallax(decal)) return false;
+            List<MTexture> textures = DecalTextures(decal);
+            if (textures == null || textures.Count == 0) return false;
+            int idx = (int) DecalFrame(decal);
+            if ((uint) idx >= (uint) textures.Count) return false;
+            MTexture tex = textures[idx];
+            if (tex == null) return false;
+            Vector2 scale = DecalScale(decal);
+            float reach = (Math.Max(tex.Width, tex.ClipRect.Width) + Math.Max(tex.Height, tex.ClipRect.Height)
+                + Math.Abs(tex.DrawOffset.X) + Math.Abs(tex.DrawOffset.Y)) * 0.5f
+                * Math.Max(Math.Abs(scale.X), Math.Abs(scale.Y)) + 8f;
+            float x = decal.Position.X, y = decal.Position.Y;
+            return x + reach < minX || x - reach > maxX || y + reach < minY || y - reach > maxY;
+        }
+
+        private static bool ImagesOffscreen(Entity entity, float minX, float minY, float maxX, float maxY) {
+            ReadOnlySpan<Component> comps = CollectionsMarshal.AsSpan(Rooms.All(entity.Components));
+            float ex = entity.Position.X, ey = entity.Position.Y;
+            for (int i = 0; i < comps.Length; i++) {
+                Component comp = comps[i];
+                if (comp == null || !comp.Visible) continue;
+                if (comp is not Image img) return false;
+                MTexture? tex = img.Texture;
+                if (tex == null) continue;
+                float w = Math.Max(tex.Width, tex.ClipRect.Width) + Math.Abs(tex.DrawOffset.X);
+                float h = Math.Max(tex.Height, tex.ClipRect.Height) + Math.Abs(tex.DrawOffset.Y);
+                float ox = img.Origin.X, oy = img.Origin.Y;
+                float sx = Math.Abs(img.Scale.X), sy = Math.Abs(img.Scale.Y);
+                float reach = Math.Max(Math.Abs(ox), Math.Abs(w - ox)) * sx + Math.Max(Math.Abs(oy), Math.Abs(h - oy)) * sy + 8f;
+                float px = ex + img.Position.X, py = ey + img.Position.Y;
+                if (px + reach >= minX && px - reach <= maxX && py + reach >= minY && py - reach <= maxY)
+                    return false;
+            }
+            return true;
+        }
+
         /// <summary>Those which may have one of these tags: the loop still looks at each of them.</summary>
         public List<Entity> Few(List<Entity> entities, int wanted) {
             if (wanted == 0 || !Ready(entities)) return Busy(entities, false);
@@ -239,7 +427,7 @@ internal static class BusyEntities {
                 for (int i = 0; i < all.Length; i++) {
                     if (!ReferenceEquals(all[i].Entity, entity)) continue;
                     Seen now = Look(entity);
-                    different |= now.Idle != all[i].Idle || now.Tags != all[i].Tags;
+                    different |= now.Idle != all[i].Idle || now.Tags != all[i].Tags || now.Cull != all[i].Cull;
                     all[i] = now;
                     break;
                 }
@@ -252,7 +440,49 @@ internal static class BusyEntities {
             if (entity == null) return new Seen { Tags = -1 };
             ref byte marks = ref Marks(entity);
             if ((marks & known1) == 0) marks |= Idle(entity) ? (byte) (known1 | idle1) : known1;
-            return new Seen { Entity = entity, Tags = entity.Tag, Idle = (marks & idle1) != 0 };
+            bool idle = (marks & idle1) != 0;
+            byte cull = !idle && verb == "draw" ? ClassifyCull(entity) : (byte) 0;
+            return new Seen { Entity = entity, Tags = entity.Tag, Idle = idle, Cull = cull };
+        }
+
+        private byte ClassifyCull(Entity entity) {
+            Type type = entity.GetType();
+            if (type == typeof(Decal)) {
+                foreach (Component c in Rooms.All(entity.Components)) {
+                    if (c == null) return 0;
+                    Type ct = c.GetType();
+                    if (ct == decalImageType) continue;
+                    if (Overrides(componentTypes, ct, typeof(Component))) return 0;
+                }
+                return 1;
+            }
+            if (type == typeof(Spikes)) {
+                foreach (Component c in Rooms.All(entity.Components)) {
+                    if (c == null) return 0;
+                    Type ct = c.GetType();
+                    if (ct == typeof(Image) || ct == typeof(Sprite)) continue;
+                    if (Overrides(componentTypes, ct, typeof(Component))) return 0;
+                }
+                return 3;
+            }
+            if (type == typeof(HangingLamp)) {
+                foreach (Component c in Rooms.All(entity.Components)) {
+                    if (c == null) return 0;
+                    Type ct = c.GetType();
+                    if (ct == typeof(Image) || ct == typeof(Sprite)) continue;
+                    if (Overrides(componentTypes, ct, typeof(Component))) return 0;
+                }
+                return 4;
+            }
+            if (Overrides(entityTypes, type, typeof(Entity))) return 0;
+            bool hasImage = false;
+            foreach (Component c in Rooms.All(entity.Components)) {
+                if (c == null) return 0;
+                Type ct = c.GetType();
+                if (ct == typeof(Image) || ct == typeof(Sprite)) { hasImage = true; continue; }
+                if (Overrides(componentTypes, ct, typeof(Component))) return 0;
+            }
+            return hasImage ? (byte) 2 : (byte) 0;
         }
 
         private void Sort(List<Entity> entities) {
@@ -263,6 +493,7 @@ internal static class BusyEntities {
             Span<Entity> kept = CollectionsMarshal.AsSpan(busy), all = CollectionsMarshal.AsSpan(entities);
             if (other.Length < all.Length) other = new Seen[all.Length * 2];
             if (tags.Length < all.Length) tags = new int[all.Length * 2];
+            if (culls.Length < all.Length) culls = new byte[all.Length * 2];
             // Most of the list is what it was, a few places further: those need no look at the entity itself.
             ReadOnlySpan<Seen> old = seen.AsSpan(0, seenCount);
             Span<Seen> now = other.AsSpan(0, all.Length);
@@ -274,7 +505,7 @@ internal static class BusyEntities {
                 while (same < end && !ReferenceEquals(old[same].Entity, entity)) same++;
                 if (same < end && entity != null) { now[i] = old[same]; from = same + 1; missed = 0; }
                 else { now[i] = Look(entity); missed++; }
-                if (!now[i].Idle) { tags[count] = now[i].Tags; kept[count++] = entity!; }
+                if (!now[i].Idle) { tags[count] = now[i].Tags; culls[count] = now[i].Cull; kept[count++] = entity!; }
             }
             CollectionsMarshal.SetCount(busy, count);
             // Do not keep those which are gone.

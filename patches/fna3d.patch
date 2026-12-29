@@ -1,5 +1,5 @@
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index 91ccd91..2902a4f 100644
+index 91ccd91323a6fc9a11813384282b41ba553f28e8..2902a4f14c38038d85e2a61eafea9518eaedb12b 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
 @@ -102,6 +102,7 @@ add_library(FNA3D
@@ -11,7 +11,7 @@ index 91ccd91..2902a4f 100644
  	src/FNA3D_Memory.c
  	src/FNA3D_PipelineCache.c
 diff --git a/include/FNA3D.h b/include/FNA3D.h
-index c76df7e..33b40fe 100644
+index c76df7eab29a655e767720e2dd979a551f525454..33b40feb5590c25ec195ee0d3a06cfbc471284df 100644
 --- a/include/FNA3D.h
 +++ b/include/FNA3D.h
 @@ -1241,6 +1241,73 @@ FNA3DAPI void FNA3D_SetVertexBufferData(
@@ -89,7 +89,7 @@ index c76df7e..33b40fe 100644
   *
   * buffer:		The vertex buffer to be read from.
 diff --git a/src/FNA3D.c b/src/FNA3D.c
-index 06f9983..0de5d69 100644
+index 06f9983bca23a5bb476ea2e7ece01039dd9643a3..0de5d690653ff5f5edceaa4c39e3c8bcb5c01760 100644
 --- a/src/FNA3D.c
 +++ b/src/FNA3D.c
 @@ -1416,6 +1416,97 @@ uint8_t FNA3D_SupportsHardwareInstancing(FNA3D_Device *device)
@@ -191,7 +191,7 @@ index 06f9983..0de5d69 100644
  {
  	/* Not traced! */
 diff --git a/src/FNA3D_Driver.h b/src/FNA3D_Driver.h
-index e3febff..6538157 100644
+index e3febffa16192c4b4af9bfa5914daed756b26f29..65381573ae89c3eb137458290df192ddb48793e9 100644
 --- a/src/FNA3D_Driver.h
 +++ b/src/FNA3D_Driver.h
 @@ -605,6 +605,32 @@ struct FNA3D_Device
@@ -228,7 +228,7 @@ index e3febff..6538157 100644
  		FNA3D_Renderer *driverData,
  		FNA3D_Buffer *buffer,
 diff --git a/src/FNA3D_Driver_OpenGL.c b/src/FNA3D_Driver_OpenGL.c
-index 8df63c7..e2fd7bc 100644
+index 8df63c71c5c6f86e47fc96a3f4e4cf1f87824a4a..e2fd7bc9e3a7e82fc6e0e02af800d687f6ebdac8 100644
 --- a/src/FNA3D_Driver_OpenGL.c
 +++ b/src/FNA3D_Driver_OpenGL.c
 @@ -28,6 +28,7 @@
@@ -1154,7 +1154,7 @@ index 8df63c7..e2fd7bc 100644
  	renderer->backbufferScaleMode = SDL_GetHintBoolean(
  		"FNA3D_BACKBUFFER_SCALE_NEAREST", 0
 diff --git a/src/FNA3D_Driver_OpenGL.h b/src/FNA3D_Driver_OpenGL.h
-index f766c3a..9c958d6 100644
+index f766c3a57979c916530cb7630459ef50217617f5..9c958d6620b6e79fc1007f64c4bfd0f94b0e2814 100644
 --- a/src/FNA3D_Driver_OpenGL.h
 +++ b/src/FNA3D_Driver_OpenGL.h
 @@ -166,6 +166,7 @@ typedef unsigned char	GLboolean;
@@ -1182,7 +1182,7 @@ index f766c3a..9c958d6 100644
  /* Multisampling */
  #define GL_MULTISAMPLE  				0x809D
 diff --git a/src/FNA3D_Driver_OpenGL_glfuncs.h b/src/FNA3D_Driver_OpenGL_glfuncs.h
-index a121f71..71f8d91 100644
+index a121f71335c052139761e52bd5eca051aa1520d9..71f8d91c37b5aff4f36a4b0c2bc1a3d723b9e242 100644
 --- a/src/FNA3D_Driver_OpenGL_glfuncs.h
 +++ b/src/FNA3D_Driver_OpenGL_glfuncs.h
 @@ -45,6 +45,7 @@ GL_EXT(EXT_draw_buffers2)
@@ -1227,7 +1227,7 @@ index a121f71..71f8d91 100644
  GL_PROC_EXT(3DTexture, OES, void, glTexSubImage3D, (GLenum a, GLint b, GLint c, GLint d, GLint e, GLsizei f, GLsizei g, GLsizei h, GLenum i, GLenum j, const GLvoid *k))
 diff --git a/src/FNA3D_Driver_OpenGL_soft.h b/src/FNA3D_Driver_OpenGL_soft.h
 new file mode 100644
-index 0000000..fa8bb87
+index 0000000000000000000000000000000000000000..fa8bb87d9f8f305c37dd84f46c049ef11d85ec28
 --- /dev/null
 +++ b/src/FNA3D_Driver_OpenGL_soft.h
 @@ -0,0 +1,634 @@
@@ -1867,10 +1867,10 @@ index 0000000..fa8bb87
 +}
 diff --git a/src/FNA3D_Driver_OpenGL_split.h b/src/FNA3D_Driver_OpenGL_split.h
 new file mode 100644
-index 0000000..b5c8bc5
+index 0000000000000000000000000000000000000000..e10c1f451d4fc8b71ae07631893a31286dc45b69
 --- /dev/null
 +++ b/src/FNA3D_Driver_OpenGL_split.h
-@@ -0,0 +1,1430 @@
+@@ -0,0 +1,1431 @@
 +/* Horizon port: draws the long formulas of an effect in a smaller picture, see FNA3D_SplitShader.h.
 + * Included by FNA3D_Driver_OpenGL.c.
 + *
@@ -2604,8 +2604,8 @@ index 0000000..b5c8bc5
 +	use->asked = 0;
 +}
 +
-+/* Returns 1 when the choice is made. */
-+static uint8_t Split_Choosing(OpenGLRenderer *renderer, SplitEffect *effect, SplitUse *use, const SplitDraw *draw)
++/* Returns 1 when the choice is made. Sets *reusedSmall when the small picture just drawn matches use->level/use->early. */
++static uint8_t Split_Choosing(OpenGLRenderer *renderer, SplitEffect *effect, SplitUse *use, const SplitDraw *draw, uint8_t *reusedSmall)
 +{
 +	const uint32_t picture = renderer->split.picture;
 +	use->grow = picture + SPLIT_AGAIN;
@@ -2633,7 +2633,7 @@ index 0000000..b5c8bc5
 +			/* Up from 3 as long as it is good, or down until it is */
 +			static const int32_t last = SDL_arraysize(splitScales) - 1;
 +			int32_t found = -1;
-+			if (good) { if (probe >= 3 && probe < last) use->probe += 1; else found = probe; }
++			if (good) { if (use->choosing == 1 && probe > use->level) use->level = probe; if (probe >= 3 && probe < last) use->probe += 1; else found = probe; }
 +			else if (probe > 3) found = probe - 1;
 +			else if (probe == 1) found = 0;
 +			else use->probe -= 1;
@@ -2674,6 +2674,7 @@ index 0000000..b5c8bc5
 +		use->level = use->probe;
 +		Split_DrawSmall(renderer, effect, 0, NULL, use->early, draw, splitScales[use->level]);
 +		Split_DrawCheck(renderer, effect, use, draw, 16);
++		if (reusedSmall != NULL && use->early == early && use->level == level) *reusedSmall = 1;
 +		use->early = early;
 +		use->loose = loose;
 +		use->level = level;
@@ -3125,7 +3126,7 @@ index 0000000..b5c8bc5
 +	unsigned char *bools, *unusedBools;
 +	double cost, many[SPLIT_LOOPS];
 +	int32_t i, was;
-+	uint8_t forced = 0, between, chosen = 0;
++	uint8_t forced = 0, between, chosen = 0, reusedSmall = 0;
 +
 +	if (	effect == NULL ||
 +		renderer->fillMode != FNA3D_FILLMODE_SOLID ||
@@ -3219,7 +3220,7 @@ index 0000000..b5c8bc5
 +		}
 +		if (use->choosing && !use->waiting)
 +		{
-+			chosen = Split_Choosing(renderer, effect, use, draw);
++			chosen = Split_Choosing(renderer, effect, use, draw, &reusedSmall);
 +		}
 +		if (chosen)
 +		{
@@ -3278,7 +3279,7 @@ index 0000000..b5c8bc5
 +			renderer->glUseProgram(effect->whole);
 +			return 0;
 +		}
-+		between = Split_Serve(renderer, effect, use, draw, floats, cost);
++		between = (reusedSmall && use->turns == 1) ? 0 : Split_Serve(renderer, effect, use, draw, floats, cost);
 +		if (use->asked == 0 && !use->choosing && use->next <= picture && (use->turns == 1 || between || use->next + 2 * SPLIT_TURNS <= picture))
 +		{
 +			/* Closer to each other when they were never looked at that far apart. */
@@ -3303,7 +3304,7 @@ index 0000000..b5c8bc5
 +}
 diff --git a/src/FNA3D_SplitShader.c b/src/FNA3D_SplitShader.c
 new file mode 100644
-index 0000000..7891c60
+index 0000000000000000000000000000000000000000..7891c60aadcadb2b30c7fd2a7508a44b7b9ab9f1
 --- /dev/null
 +++ b/src/FNA3D_SplitShader.c
 @@ -0,0 +1,916 @@
@@ -4225,7 +4226,7 @@ index 0000000..7891c60
 +}
 diff --git a/src/FNA3D_SplitShader.h b/src/FNA3D_SplitShader.h
 new file mode 100644
-index 0000000..2a984a9
+index 0000000000000000000000000000000000000000..2a984a9eae8db3d382ccf53a543d3290117683d9
 --- /dev/null
 +++ b/src/FNA3D_SplitShader.h
 @@ -0,0 +1,55 @@
