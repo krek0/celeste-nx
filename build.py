@@ -10,7 +10,7 @@ the files for the SD card that this application makes of this game.
 
 Each stage runs again only when something it reads has changed: its recipe, its sources, or the result of another stage.
 Edit the sources in artifacts/build/sources directly; the build writes the edits to patches/ (see eng/sources.py).
-Nothing here is ever published, and the game and FMOD never enter the engine."""
+Nothing here is ever published, and the game never enters the engine. Unmodified FMOD runtime .so files are bundled in engine/fmod/ for releases (with permission from Firelight Technologies)."""
 import argparse, hashlib, json, os, shutil, subprocess, sys, time, zipfile
 from pathlib import Path
 ROOT = Path(__file__).resolve().parent
@@ -171,8 +171,10 @@ def main():
     b.stage('app', [ROOT / 'app'], ['celeste-nx/celeste-nx', 'celeste-nx/celeste-nx.dll'], make_app)
 
     def make_engine():
-        for folder in ('installer', 'managed', 'compiler', 'crossgen2'):
-            if (engine / folder).exists(): shutil.rmtree(engine / folder)
+        if engine.exists():
+            for old in engine.iterdir():
+                if old.name == 'Mods': continue
+                shutil.rmtree(old) if old.is_dir() else old.unlink()
         # Everest and its installer, with this FNA. Not what is only for a PC: other systems, the .NET that Everest downloads, its splash screen.
         useless = shutil.ignore_patterns('.git', '*.pdb', 'runtimes', 'EverestSplash', 'piton', 'piton-runtime.yaml', 'MiniInstaller-*', 'lib64-osx', 'lib64-win-*', 'osx', 'win.*', '*.so', '*.so.*')
         for name in ('everest', 'installer'): shutil.copytree(out / 'everest' / name, engine / 'installer', ignore=useless, dirs_exist_ok=True)
@@ -210,8 +212,11 @@ def main():
         run([program, 'precompile', '--compiler', engine / 'compiler', '--input', plain, '--output', engine / 'managed'])
         for name in ('celeste-nx.nro', 'celeste-nx.nacp'): shutil.copy2(out / 'host' / name, engine)
         for name in ('celeste-nx-manager.nro', 'celeste-nx-manager.nacp'): shutil.copy2(out / 'manager' / name, engine)
-    b.stage('engine', [program.with_suffix('.dll'), ROOT / 'src/Steamworks', ROOT / 'src/SwitchUpdater', runtime / 'src/coreclr/tools/aot/crossgen2', runtime / 'src/coreclr/tools/Common/JitInterface/JitConfigProvider.cs', out / 'everest/everest', out / 'everest/installer', out / fna, json.dumps(lock['crossgen2']), out / jit, out / framework, out / corelib, out / 'host/celeste-nx.nro', out / 'manager/celeste-nx-manager.nro'],
-            [f'celeste-nx/engine/{f}' for f in ('installer', 'managed', 'compiler', 'crossgen2', 'everest-version.txt', 'celeste-nx.nro', 'celeste-nx.nacp', 'celeste-nx-manager.nro', 'celeste-nx-manager.nacp')], make_engine)
+        (engine / 'fmod').mkdir()
+        for name in ('libfmod.so', 'libfmodstudio.so'):
+            shutil.copy2(out / 'fmod/sdk/android' / name, engine / 'fmod' / name)
+    b.stage('engine', [program.with_suffix('.dll'), ROOT / 'src/Steamworks', ROOT / 'src/SwitchUpdater', runtime / 'src/coreclr/tools/aot/crossgen2', runtime / 'src/coreclr/tools/Common/JitInterface/JitConfigProvider.cs', out / 'everest/everest', out / 'everest/installer', out / fna, json.dumps(lock['crossgen2']), out / jit, out / framework, out / corelib, out / 'host/celeste-nx.nro', out / 'manager/celeste-nx-manager.nro', out / 'fmod/sdk/android/libfmod.so', out / 'fmod/sdk/android/libfmodstudio.so'],
+            [f'celeste-nx/engine/{f}' for f in ('installer', 'managed', 'compiler', 'crossgen2', 'everest-version.txt', 'celeste-nx.nro', 'celeste-nx.nacp', 'celeste-nx-manager.nro', 'celeste-nx-manager.nacp', 'fmod')], make_engine)
 
     # The mod needs the game to be compiled. It holds nothing of it.
     b.stage('game', [a.game / 'Celeste.exe', program.with_suffix('.dll'), engine / 'installer'], ['game'], lambda: run([program, 'patch', '--game', a.game, '--engine', engine, '--output', out / 'game']))
@@ -228,7 +233,7 @@ def main():
     icon = ROOT / 'local/icon.jpg'
     b.stage('sd', [a.game / 'Celeste.exe', FMOD, icon if icon.exists() else '', program.with_suffix('.dll'), engine],
             ['sd/switch/celeste-nx/celeste-nx.nro', 'sd/switch/celeste-nx/Celeste.dll', 'sd/switch/celeste-nx/system/orig/Celeste.exe', 'sd/switch/celeste-nx/system/000-CelesteNX.zip', 'sd/switch/celeste-nx-manager/celeste-nx-manager.nro'],
-            lambda: run([program, 'build', '--game', a.game, '--fmod', a.fmod_android, '--output', out / 'sd', *(['--icon', icon] if icon.exists() else [])]))
+            lambda: run([program, 'build', '--game', a.game, '--output', out / 'sd', *(['--icon', icon] if icon.exists() else [])]))
 
     def make_package():
         folder, image = out / 'package', out / 'CelesteNX-x86_64.AppImage'

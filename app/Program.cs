@@ -7,11 +7,11 @@ internal static class Program {
     private const string Help = """
         Celeste NX: makes the files of Celeste for a Switch that runs homebrew, from your own copy of the game.
 
-          celeste-nx                                              the window
-          celeste-nx build --game DIR --fmod FILE --output DIR    the same, without a window
+          celeste-nx                                                the window
+          celeste-nx build --game DIR --output DIR [--fmod FILE]    the same, without a window
               --game    the folder of Celeste, for Linux or for Windows
-              --fmod    fmodstudioapi11014android.tar.gz, from fmod.com
               --output  where the folder "switch" goes, for example the SD card itself
+              --fmod    fmodstudioapi11014android.tar.gz (optional when bundled in engine)
               --icon          another icon: a JPEG of 256 by 256
               --engine        the engine, when it is not next to this program
               --import-saves  copy PC Saves/*.celeste into switch/celeste-nx/Saves
@@ -49,7 +49,7 @@ internal static class Program {
         Engine FindEngine() => new(options.GetValueOrDefault("engine") ?? Engine.Beside);
         switch (verb) {
             case "build":
-                new Maker(FindEngine(), Need("game"), Need("fmod"), Need("output"), options.GetValueOrDefault("icon"), progress, importSaves).Run(CancellationToken.None).GetAwaiter().GetResult();
+                new Maker(FindEngine(), Need("game"), options.GetValueOrDefault("fmod"), Need("output"), options.GetValueOrDefault("icon"), progress, importSaves).Run(CancellationToken.None).GetAwaiter().GetResult();
                 return 0;
             case "patch":
                 Everest.Patch(FindEngine(), new Game(Need("game")), Need("output"), CancellationToken.None).GetAwaiter().GetResult();

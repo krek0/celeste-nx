@@ -1,7 +1,7 @@
 # Source and distribution notices
 
 Third-party source keeps its own notices and licenses. This repository
-does not grant rights to the commercial Celeste game or FMOD SDK/libraries.
+does not grant rights to the commercial Celeste game or FMOD SDK.
 
 | Component | Source and license |
 | --- | --- |
@@ -24,7 +24,7 @@ does not grant rights to the commercial Celeste game or FMOD SDK/libraries.
 | Certificate authorities | The list of Mozilla, MPL 2.0, as Debian or Ubuntu packages it in `ca-certificates`; inside the program |
 | Lua | NLua/lua source pin matching KeraLua, MIT; native/lua/build.py |
 | Android ELF loader | NaGaa95/hl2_nx at 41e045ea275fcfae906009f165a6635725e9a08f, MIT; source/so_util.c and .h only |
-| FMOD | User-supplied Android ARM64 SDK 1.10.14, proprietary Firelight Technologies license; no SDK bytes included here |
+| FMOD | FMOD Studio Engine 1.10.14 (Android ARM64 runtime libraries `libfmod.so` and `libfmodstudio.so`), proprietary software by Firelight Technologies Pty Ltd. Unmodified runtime `.so` libraries are redistributed in the free Celeste NX release installers with written permission from Firelight Technologies Pty Ltd. No FMOD files or SDK headers are stored in this Git repository. |
 | Celeste PC FNA | User-owned supported PC distribution; no game implementation/asset distribution license is provided |
 
 Exact Git pins are in sources.lock.json and dependency submodules/manifests.
@@ -34,7 +34,5 @@ redistributing binaries. NuGet dependency notices remain with their packages.
 Upstream Everest retains stripped compilation references and its desktop support
 submodule. Do not replace stripped references in Git with original game binaries.
 
-The locally generated SD ZIP includes the user's game content, patched game
-assemblies and FMOD libraries. It is an installation output, not a public release
-asset. Preserve the notices for any third-party dependencies distributed separately. No leaked Nintendo SDK, proprietary decompilation
+The released desktop installers include the unmodified FMOD Studio 1.10.14 Android ARM64 runtime libraries (`libfmod.so` and `libfmodstudio.so`) with written permission from Firelight Technologies Pty Ltd. The locally generated SD ZIP also includes the user's game content and patched game assemblies and is an installation output, not a public release asset. Preserve the notices for any third-party dependencies distributed separately. No leaked Nintendo SDK, proprietary decompilation
 or repackaged derivative is a source input to this port.

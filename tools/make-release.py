@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Package release assets for Celeste NX (zero game/FMOD/Nintendo files):
+"""Package release assets for Celeste NX (zero game/Nintendo files; unmodified FMOD runtime .so
+libraries are bundled in the desktop installers with written permission from Firelight Technologies):
 - celeste-nx-switch-update.zip  (OTA archive consumed by Celeste NX Manager)
 - CelesteNX-win-x64.exe         (Standalone single-file Windows GUI installer)
 - CelesteNX-x86_64.AppImage     (copied if already built by build.py package)
@@ -24,15 +25,21 @@ def make_switch_ota(eng: Path, out_zip: Path, version: str):
         if (eng / 'celeste-nx-manager.nro').is_file():
             z.write(eng / 'celeste-nx-manager.nro', 'celeste-nx-manager.nro')
         if (eng / 'Mods/000-CelesteNX.zip').is_file():
-            z.write(eng / 'Mods/000-CelesteNX.zip', 'Mods/000-CelesteNX.zip')
+            z.write(eng / 'Mods/000-CelesteNX.zip', 'system/000-CelesteNX.zip')
         if (eng / 'everest-version.txt').is_file():
-            z.write(eng / 'everest-version.txt', 'everest-version.txt')
-        z.writestr('version.txt', version.strip() + '\n')
-        add_dir(z, eng / 'managed')
+            z.write(eng / 'everest-version.txt', 'system/everest-version.txt')
+        z.writestr('system/version.txt', version.strip() + '\n')
+        add_dir(z, eng / 'managed', 'system')
+        fna_aot = ROOT / 'artifacts/build/sd/switch/celeste-nx/system/FNA.dll'
+        fna_il = eng / 'installer/everest-lib/FNA.dll'
+        if fna_aot.is_file():
+            z.write(fna_aot, 'system/FNA.dll')
+        elif fna_il.is_file():
+            z.write(fna_il, 'system/FNA.dll')
         if (eng / 'crossgen2').is_dir():
-            add_dir(z, eng / 'crossgen2', 'crossgen2')
+            add_dir(z, eng / 'crossgen2', 'system/crossgen2')
         if (eng / 'installer').is_dir():
-            add_dir(z, eng / 'installer', 'update-installer')
+            add_dir(z, eng / 'installer', 'system/update-installer')
     print(f'{out_zip} ({out_zip.stat().st_size / (1024 * 1024):.1f} MiB)')
 
 

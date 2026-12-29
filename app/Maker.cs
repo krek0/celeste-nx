@@ -1,14 +1,16 @@
 namespace CelesteNX.App;
 
-/// <summary>Everything between the game and FMOD, which the player gives, and the folder for the SD card.</summary>
-internal sealed class Maker(Engine engine, string gamePath, string fmodPath, string output, string? iconPath, Steps progress, bool importSaves = false) {
+/// <summary>Everything between the game (which the player gives) and the folder for the SD card.</summary>
+internal sealed class Maker(Engine engine, string gamePath, string? fmodPath, string output, string? iconPath, Steps progress, bool importSaves = false) {
     /// <summary>The same place on every console. Saves and mods of an earlier installation stay.</summary>
     public string Target { get; } = Path.Combine(output, "switch", "celeste-nx");
 
     public async Task Run(CancellationToken stop) {
         progress.Say(0, "Checking your files");
         Game game = await Task.Run(() => new Game(gamePath), stop);
-        await Task.Run(() => Fmod.Check(fmodPath), stop);
+        if (fmodPath != null) await Task.Run(() => Fmod.Check(fmodPath), stop);
+        else if (engine.HasBundledFmod) await Task.Run(() => Fmod.CheckBundled(engine.Fmod), stop);
+        else throw new Problem("FMOD libraries are not bundled in this engine. Pass --fmod with fmodstudioapi11014android.tar.gz.");
         Directory.CreateDirectory(Target);
         // Not the usual temporary folder: on Linux that one is often in memory, and this takes a gigabyte.
         string temporary = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData, Environment.SpecialFolderOption.Create), "celeste-nx", "work-" + Environment.ProcessId);
@@ -36,7 +38,8 @@ internal sealed class Maker(Engine engine, string gamePath, string fmodPath, str
                 File.Copy(Path.Combine(temporary, "FNA.dll"), Path.Combine(sysDir, "FNA.dll"), true);
                 File.Copy(Path.Combine(temporary, "MMHOOK_Celeste.dll"), Path.Combine(sysDir, "MMHOOK_Celeste.dll"), true);
                 Files.CopyFolder(engine.Mods, sysDir);
-                Fmod.Extract(fmodPath, Path.Combine(sysDir, "lib"));
+                if (fmodPath != null) Fmod.Extract(fmodPath, Path.Combine(sysDir, "lib"));
+                else Fmod.CopyBundled(engine.Fmod, Path.Combine(sysDir, "lib"));
                 var pictures = new LoadingScreen(game);
                 byte[] icon = iconPath != null ? File.ReadAllBytes(iconPath) : Nro.Jpeg(pictures.Icon());
                 File.WriteAllBytes(Path.Combine(Target, "celeste-nx.nro"), Nro.Finish(File.ReadAllBytes(engine.Program), File.ReadAllBytes(engine.Title), icon));

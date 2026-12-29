@@ -41,7 +41,7 @@
           <Button Grid.Column="1" x:Name="GameButton" Content="Choose" VerticalAlignment="Center" Click="ChooseGame" />
         </Grid>
       </Border>
-      <Border Classes="row">
+      <Border Classes="row" x:Name="FmodRow">
         <Grid ColumnDefinitions="*,Auto" ColumnSpacing="14">
           <StackPanel Spacing="3">
             <TextBlock Classes="name" Text="2.  FMOD, the sound library" />
@@ -54,7 +54,7 @@
       <Border Classes="row">
         <Grid ColumnDefinitions="*,Auto" ColumnSpacing="14">
           <StackPanel Spacing="3">
-            <TextBlock Classes="name" Text="3.  Where to put the result" />
+            <TextBlock Classes="name" x:Name="OutputTitle" Text="3.  Where to put the result" />
             <TextBlock Classes="hint" x:Name="OutputText" />
           </StackPanel>
           <Button Grid.Column="1" x:Name="OutputButton" Content="Choose" VerticalAlignment="Center" Click="ChooseOutput" />
@@ -68,6 +68,7 @@
       <TextBlock x:Name="Message" TextWrapping="Wrap" MaxLines="6" />
       <ProgressBar x:Name="Bar" Height="10" CornerRadius="5" Maximum="1" IsVisible="False" />
       <Button x:Name="Go" Content="Build" Classes="accent" HorizontalAlignment="Stretch" HorizontalContentAlignment="Center" VerticalContentAlignment="Center" CornerRadius="8" Height="44" FontSize="16" Click="Build" />
+      <TextBlock Text="Audio powered by FMOD Studio by Firelight Technologies Pty Ltd." Classes="hint" FontSize="11" HorizontalAlignment="Center" Opacity="0.7" />
     </StackPanel>
   </Grid>
 </Window>

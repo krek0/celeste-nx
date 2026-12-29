@@ -3,9 +3,21 @@ using System.Security.Cryptography;
 
 namespace CelesteNX.App;
 
-/// <summary>What build.py makes and this program comes with. It holds nothing of the game nor of FMOD.</summary>
+/// <summary>What build.py makes and this program comes with. It holds nothing of the game.</summary>
 internal sealed class Engine {
     private static string? extracted;
+
+    /// <summary>Checks whether the companion or embedded engine bundles FMOD runtime libraries without extracting engine.zip.</summary>
+    public static bool HasBundledFmodBeside() {
+        string local = Path.Combine(AppContext.BaseDirectory, "engine");
+        if (Directory.Exists(local)) return CelesteNX.App.Fmod.HasBundled(Path.Combine(local, "fmod"));
+        if (extracted != null && Directory.Exists(extracted)) return CelesteNX.App.Fmod.HasBundled(Path.Combine(extracted, "fmod"));
+        using Stream? embedded = typeof(Engine).Assembly.GetManifestResourceStream("engine.zip");
+        if (embedded == null) return false;
+        using var zip = new ZipArchive(embedded, ZipArchiveMode.Read);
+        return zip.GetEntry("fmod/libfmod.so") != null && zip.GetEntry("fmod/libfmodstudio.so") != null;
+    }
+
     public static string Beside {
         get {
             string local = Path.Combine(AppContext.BaseDirectory, "engine");
@@ -47,6 +59,8 @@ internal sealed class Engine {
     public string ManagerTitle => Path.Combine(folder, "celeste-nx-manager.nacp");
     public string Crossgen2 => Path.Combine(folder, "crossgen2");
     public string EverestVersion => Path.Combine(folder, "everest-version.txt");
+    public string Fmod => Path.Combine(folder, "fmod");
+    public bool HasBundledFmod => CelesteNX.App.Fmod.HasBundled(Fmod);
 }
 
 internal static class Files {

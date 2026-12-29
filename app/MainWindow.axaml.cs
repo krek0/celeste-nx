@@ -11,6 +11,7 @@ public sealed partial class MainWindow : Window {
         FmodHint = "fmodstudioapi11014android.tar.gz: FMOD Studio API 1.10.14 for Android. The site asks for a free account.",
         OutputHint = "Your SD card, or any folder: you then copy the folder \"switch\" to the card.";
     private static readonly IBrush good = Brush.Parse("#A8E6A1"), bad = Brush.Parse("#FF9C9C"), plain = Brush.Parse("#C9BEDD");
+    private readonly bool bundledFmod = Engine.HasBundledFmodBeside();
     private string? game, fmod, output;
     private bool detected;
     private CancellationTokenSource? working;
@@ -35,13 +36,16 @@ public sealed partial class MainWindow : Window {
     private void Refresh() {
         void Row(TextBlock text, string? chosen, string hint) { text.Text = chosen ?? hint; text.Foreground = chosen != null ? good : plain; }
         Row(GameText, game, GameHint); Row(FmodText, fmod, FmodHint); Row(OutputText, output, OutputHint);
-        GameFound.IsVisible = detected; FmodLink.IsVisible = fmod == null;
+        GameFound.IsVisible = detected;
+        FmodRow.IsVisible = !bundledFmod;
+        FmodLink.IsVisible = !bundledFmod && fmod == null;
+        OutputTitle.Text = bundledFmod ? "2.  Where to put the result" : "3.  Where to put the result";
         bool hasSaves = game != null && Directory.Exists(Path.Combine(game, "Saves")) && Directory.EnumerateFiles(Path.Combine(game, "Saves"), "*.celeste").Any();
         SavesRow.IsVisible = hasSaves;
         if (!hasSaves) ImportSavesCheck.IsChecked = false;
         Choices.IsEnabled = working == null;
         Go.Content = working == null ? "Build" : "Stop";
-        Go.IsEnabled = working != null || (game != null && fmod != null && output != null);
+        Go.IsEnabled = working != null || (game != null && (bundledFmod || fmod != null) && output != null);
         Bar.IsVisible = working != null;
     }
 
@@ -84,7 +88,7 @@ public sealed partial class MainWindow : Window {
         string text; IBrush color = bad;
         try {
             bool importSaves = SavesRow.IsVisible && ImportSavesCheck.IsChecked == true;
-            var maker = new Maker(new Engine(Engine.Beside), game!, fmod!, output!, null, steps, importSaves);
+            var maker = new Maker(new Engine(Engine.Beside), game!, bundledFmod ? null : fmod, output!, null, steps, importSaves);
             await Task.Run(() => maker.Run(cancel.Token));
             text = $"Done. Copy the folder \"switch\" to your SD card if it is not already there, then start Celeste NX from the homebrew menu. Mods go in switch/celeste-nx/Mods.";
             color = good;

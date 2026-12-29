@@ -8,7 +8,7 @@ python3 build.py --fmod-android fmodstudioapi11014android.tar.gz --game celeste
 
 It gives:
 
-- `artifacts/build/CelesteNX-x86_64.AppImage`: the application, with the engine in it. It holds nothing of the game nor of FMOD. `artifacts/build/celeste-nx` is the same, as a folder.
+- `artifacts/build/CelesteNX-x86_64.AppImage`: the application, with the engine (and bundled unmodified FMOD 1.10.14 runtime `.so` libraries) in it. It holds nothing of the game. `artifacts/build/celeste-nx` is the same, as a folder.
 - `artifacts/build/sd`: the files for the SD card, made by this application from this game.
 
 The first build compiles .NET, its libraries and ICU: it is long. The next ones only do again what changed.
@@ -25,7 +25,7 @@ The first build compiles .NET, its libraries and ICU: it is long. The next ones 
 | `fmod` | the loader for the Android library of FMOD |
 | `host` | the program of the console |
 | `app` | the application |
-| `engine` | what goes with it: Everest, the runtime ready for the console, the compiler, the program |
+| `engine` | what goes with it: Everest, the runtime ready for the console, the compiler, the program, and the FMOD runtime `.so` files |
 | `game` | the game patched by Everest, to compile the mod against it |
 | `mod` | the built-in mod, and the one that drives the measurements |
 | `sd` | the files for the card |
