@@ -51,8 +51,9 @@ internal static class HotMethods {
 
     public static void Unload() => stop = true;
 
-    // Playing: leave the processor to the game.
+    // Playing or loading a map: leave the processor and JIT lock to the game.
     private static bool Playing => Engine.Scene is Level;
+    private static bool Busy => Engine.Scene is Level or LevelLoader;
 
     private static void Run() {
         try {
@@ -70,11 +71,16 @@ internal static class HotMethods {
             first.Look();
             first.Add(firstBefore);
             // At the end of each map, and a few times in each of them. Not while loading: the card is busy.
+            bool pendingSave = false;
             for (int time = 0; !stop; ) {
                 Thread.Sleep(500);
-                bool playing = Playing, left = !playing && time > 0;
+                bool playing = Playing, loading = Engine.Scene is LevelLoader;
+                if (!playing && time > 0) pendingSave = true;
                 time = playing ? time + 1 : 0;
-                if (!left && time != 30 && time != 120 && (time == 0 || time % 600 != 0)) continue;
+                if (loading) continue;
+                bool periodic = time == 30 || time == 120 || (time > 0 && time % 600 == 0);
+                if (!pendingSave && !periodic) continue;
+                pendingSave = false;
                 hot.Look();
                 hot.Write();
                 first.Look();
@@ -127,7 +133,7 @@ internal static class HotMethods {
         var better = new HashSet<Place>(others);
         int prepared = 0, gone = 0, left = 0;
         foreach (Place place in wanted) {
-            while (Playing && !stop) Thread.Sleep(250);
+            while (Busy && !stop) Thread.Sleep(250);
             if (stop) return;
             if (better.Contains(place)) { left++; continue; }
             nint method = Find(modules, place);
@@ -143,7 +149,7 @@ internal static class HotMethods {
             long start = System.Diagnostics.Stopwatch.GetTimestamp();
             int prepared = 0, all = 0;
             foreach (MethodBase hooked in HookedMethods.List()) {
-                while (Playing && !stop) Thread.Sleep(250);
+                while (Busy && !stop) Thread.Sleep(250);
                 if (stop) return;
                 nint method = hooked.MethodHandle.Value;
                 all++; prepared += CelestePrepareMethods(&method, 1);
@@ -164,7 +170,7 @@ internal static class HotMethods {
             if ((methods[count] = Find(modules, wanted[i])) != 0) count++;
             else gone++;
             if (count < Group && i < wanted.Count - 1) continue;
-            while (Playing && !stop) Thread.Sleep(250);
+            while (Busy && !stop) Thread.Sleep(250);
             // A few at a time: what the game itself asks for does not wait long behind them.
             int done = CelesteBetterCompilations(), queued = CelesteOptimizeEarly(methods, count);
             asked += queued;

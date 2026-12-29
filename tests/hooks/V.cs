@@ -28,6 +28,10 @@ Step("cassette blocks with and without the shortcut", () => Cassettes.Run(game))
 Step("hooks added and removed, grouped or not", () => Chains.Run());
 Step("the same hooks that come and go with the maps", () => Returns.Run());
 Step("repeated atlas frames", () => AtlasCache.Run());
+Step("spatial grid triggers & player colliders", () => SpatialTriggerColliderTest.Run(turbo));
+Step("CullHelper cached camera bounds", () => CullHelperCacheTest.Run());
+Step("off-screen entity/dust/tentacle culling", () => OffscreenEntitiesTest.Run());
+Step("loading fast paths (MapDataFixup, Content, ParseName)", () => LoadingFastPathsTest.Run());
 Console.WriteLine(bad == 0 ? "ALL GOOD" : $"{bad} FAILURE(S)");
 return bad;
 
@@ -419,5 +423,353 @@ static class AtlasCache {
         if (!ReferenceEquals(atlas.GetAtlasSubtexturesAt("anim/frame", 10), extra)) wrong++;
         Console.WriteLine($"        550000 lookups in {ms:F1} ms, {wrong} wrong");
         if (wrong > 0) throw new Exception("atlas subtexture cache mismatch");
+    }
+}
+
+static class SpatialTriggerColliderTest {
+    const BindingFlags all = BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public;
+    public static void Run(Assembly turbo) {
+        Type tc = turbo.GetType("CelesteNX.TriggerCheck", true)!;
+        var nearTrig = tc.GetMethod("Near", all)!.CreateDelegate<Func<List<Monocle.Entity>, Celeste.Player, List<Monocle.Entity>>>();
+        var againTrig = tc.GetMethod("Again", all)!.CreateDelegate<Func<Celeste.Player, bool>>();
+        var nearPC = tc.GetMethod("NearColliders", all)!.CreateDelegate<Func<List<Monocle.Component>, Celeste.Player, List<Monocle.Component>>>();
+        var againPC = tc.GetMethod("AgainColliders", all)!.CreateDelegate<Func<Celeste.Player, bool>>();
+        var forget = tc.GetMethod("Forget", all)!.CreateDelegate<Action>();
+        var random = new Random(29);
+        float F(float a, float b) => random.Next(3) == 0 ? MathF.Round(a + (b - a) * random.NextSingle()) : a + (b - a) * random.NextSingle();
+        Monocle.Collider One() => random.Next(4) switch { 0 => new Monocle.Circle(F(2, 16), F(-8, 8), F(-8, 8)), _ => new Monocle.Hitbox(F(8, 80), F(8, 80), F(-8, 8), F(-8, 8)) };
+        var player = (Celeste.Player) RuntimeHelpers.GetUninitializedObject(typeof(Celeste.Player));
+        player.Collidable = true;
+        int wrongTrig = 0, wrongPC = 0, trigHits = 0, pcHits = 0;
+
+        // 1. Trigger spatial grid vs brute force
+        for (int r = 0; r < 20; r++) {
+            forget();
+            var triggers = new List<Monocle.Entity>();
+            int n = random.Next(200, 900);
+            for (int i = 0; i < n; i++) {
+                var tr = (Celeste.Trigger) RuntimeHelpers.GetUninitializedObject(typeof(Celeste.CameraTargetTrigger));
+                typeof(Monocle.Entity).GetField("<Components>k__BackingField", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(tr, Activator.CreateInstance(typeof(Monocle.ComponentList), BindingFlags.Instance | BindingFlags.NonPublic, null, [tr], null));
+                tr.Position = new(F(-1200, 1200), F(-800, 800));
+                tr.Collider = new Monocle.Hitbox(F(16, 160), F(16, 160));
+                tr.Collidable = true;
+                triggers.Add(tr);
+            }
+            for (int q = 0; q < 50; q++) {
+                player.Position = new(F(-1200, 1200), F(-800, 800));
+                player.Collider = new Monocle.Hitbox(8, 11, -4, -11);
+                var want = new List<Monocle.Entity>();
+                foreach (Celeste.Trigger tr in triggers)
+                    if (tr.Triggered || player.CollideCheck(tr)) want.Add(tr);
+                var got = nearTrig(triggers, player);
+                if (!got.SequenceEqual(want)) wrongTrig++;
+                // Toggle Triggered on touched triggers just like Player.orig_Update does
+                foreach (Celeste.Trigger tr in got) tr.Triggered = player.CollideCheck(tr);
+                trigHits += want.Count;
+                againTrig(player);
+            }
+        }
+
+        // 2. PlayerCollider spatial grid vs brute force (Spikes + moving + Circle + ColliderList)
+        for (int r = 0; r < 20; r++) {
+            forget();
+            var pcs = new List<Monocle.Component>();
+            int n = random.Next(200, 900);
+            for (int i = 0; i < n; i++) {
+                Monocle.Entity ent;
+                if (random.Next(2) == 0) {
+                    ent = (Celeste.Spikes) RuntimeHelpers.GetUninitializedObject(typeof(Celeste.Spikes));
+                    typeof(Monocle.Entity).GetField("<Components>k__BackingField", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(ent, Activator.CreateInstance(typeof(Monocle.ComponentList), BindingFlags.Instance | BindingFlags.NonPublic, null, [ent], null));
+                    ent.Position = new(F(-1200, 1200), F(-800, 800));
+                    ent.Collider = new Monocle.Hitbox(F(8, 64), F(4, 16));
+                } else {
+                    ent = new Monocle.Entity(new(F(-1200, 1200), F(-800, 800)));
+                    ent.Collider = random.Next(3) == 0 ? new Monocle.ColliderList(One(), One()) : One();
+                }
+                ent.Collidable = random.Next(6) != 0;
+                var pc = new Celeste.PlayerCollider(_ => { }, random.Next(5) == 0 ? One() : null);
+                ent.Add(pc);
+                pcs.Add(pc);
+            }
+            for (int q = 0; q < 50; q++) {
+                // Move a few non-spike entities dynamically to test Tier-2 verification + promotion
+                if (q % 10 == 5) {
+                    for (int m = 0; m < 4; m++) {
+                        var pc = (Celeste.PlayerCollider) pcs[random.Next(pcs.Count)];
+                        if (pc.Entity.GetType() != typeof(Celeste.Spikes))
+                            pc.Entity.Position += new Microsoft.Xna.Framework.Vector2(F(-60, 60), F(-60, 60));
+                        else
+                            pc.Entity.Position += new Microsoft.Xna.Framework.Vector2(0, q % 20 == 5 ? -1 : 1); // simulate CassetteBlock ShiftSize
+                    }
+                }
+                player.Position = new(F(-1200, 1200), F(-800, 800));
+                player.Collider = new Monocle.Hitbox(8, 11, -4, -11);
+                var got = nearPC(pcs, player).ToList();
+                againPC(player);
+                var gotSet = new HashSet<Monocle.Component>(got, ReferenceEqualityComparer.Instance);
+                foreach (Celeste.PlayerCollider pc in pcs) {
+                    bool hit = pc.Check(player);
+                    if (hit) {
+                        pcHits++;
+                        if (!gotSet.Contains(pc)) wrongPC++;
+                    }
+                }
+            }
+        }
+        forget();
+        Console.WriteLine($"        triggers: {trigHits} hits, {wrongTrig} wrong; playerColliders: {pcHits} hits, {wrongPC} wrong");
+        if (wrongTrig > 0 || wrongPC > 0 || trigHits < 50 || pcHits < 50) throw new Exception("spatial trigger/collider grid mismatch");
+    }
+}
+
+static class CullHelperCacheTest {
+    public static void Run() {
+        var r = new Random(31);
+        var c1 = new Monocle.Camera(320, 180);
+        var c2 = new Monocle.Camera(640, 360);
+        int wrong = 0;
+        for (int i = 0; i < 5000; i++) {
+            var cam = (i % 7 == 0) ? c2 : c1;
+            if (i % 13 == 0) {
+                cam.Position = new(r.Next(-2000, 2000), r.Next(-2000, 2000));
+                cam.Zoom = r.Next(3) == 0 ? 1f : 0.5f + r.NextSingle() * 2f;
+            }
+            float x = cam.Position.X + r.Next(-200, 600);
+            float y = cam.Position.Y + r.Next(-200, 500);
+            float w = r.Next(1, 100), h = r.Next(1, 100), len = r.Next(0, 16);
+            bool want = x + w >= cam.Left - len && x <= cam.Right + len && y + h >= cam.Top - len && y <= cam.Bottom + 180f + len;
+            bool got = Celeste.Mod.Helpers.CullHelper.IsRectangleVisible(x, y, w, h, len, cam);
+            if (got != want) wrong++;
+        }
+        Console.WriteLine($"        5000 CullHelper checks, {wrong} wrong");
+        if (wrong > 0) throw new Exception("CullHelper cache mismatch");
+    }
+}
+
+static class OffscreenEntitiesTest {
+    const BindingFlags all = BindingFlags.Instance | BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic;
+    static void SetField(object o, string n, object? v) { for (Type? t = o.GetType(); t != null; t = t.BaseType) if (t.GetField(n, all | BindingFlags.DeclaredOnly) is { } f) { f.SetValue(o, v); return; } throw new Exception("field " + n); }
+    public static void Run() {
+        var level = new Celeste.Level { Camera = new Monocle.Camera(320, 180) };
+        var tracker = new Monocle.Tracker();
+        foreach (var f in typeof(Monocle.Scene).GetFields(all)) if (f.FieldType == typeof(Monocle.Tracker)) f.SetValue(level, tracker);
+        var dustList = new List<Monocle.Component>();
+        tracker.Components[typeof(Celeste.DustEdge)] = dustList;
+        var dustEdges = (Celeste.DustEdges) RuntimeHelpers.GetUninitializedObject(typeof(Celeste.DustEdges));
+        SetField(dustEdges, "<Scene>k__BackingField", level);
+        var anyDust = typeof(Celeste.DustEdges).GetMethod("_AnyDustVisible", all)!.CreateDelegate<Func<Celeste.DustEdges, bool>>();
+        var debrisIdle = typeof(Celeste.FloatingDebris).GetMethod("_OffscreenIdle", all)!.CreateDelegate<Func<Celeste.FloatingDebris, bool>>();
+        var boosterOff = typeof(Celeste.WallBooster).GetMethod("_OffscreenVisuals", all)!.CreateDelegate<Func<Celeste.WallBooster, bool>>();
+        int wrong = 0, checks = 0;
+
+        // DustEdges: empty -> false; far dust -> false; on-screen dust -> true
+        if (anyDust(dustEdges)) wrong++;
+        var farE = new Monocle.Entity(new(2000, 2000)) { Visible = true };
+        var farDust = new Celeste.DustEdge(() => { }) { Visible = true };
+        farE.Add(farDust); dustList.Add(farDust);
+        if (anyDust(dustEdges)) wrong++;
+        var nearE = new Monocle.Entity(new(100, 80)) { Visible = true };
+        var nearDust = new Celeste.DustEdge(() => { }) { Visible = true };
+        nearE.Add(nearDust); dustList.Add(nearDust);
+        if (!anyDust(dustEdges)) wrong++;
+        checks += 3;
+
+        // FloatingDebris: idle off-screen -> skipped; moving or on-screen -> never skipped
+        var r = new Random(41);
+        for (int i = 0; i < 500; i++) {
+            level.Camera.Position = new(r.Next(-500, 500), r.Next(-500, 500));
+            var d = (Celeste.FloatingDebris) RuntimeHelpers.GetUninitializedObject(typeof(Celeste.FloatingDebris));
+            var p = new Microsoft.Xna.Framework.Vector2(r.Next(-900, 900), r.Next(-900, 900));
+            d.Position = p;
+            SetField(d, "<Scene>k__BackingField", level);
+            SetField(d, "start", i % 5 == 0 ? p + new Microsoft.Xna.Framework.Vector2(1, 0) : p);
+            SetField(d, "pushOut", i % 7 == 0 ? new Microsoft.Xna.Framework.Vector2(2, 0) : Microsoft.Xna.Framework.Vector2.Zero);
+            bool skipped = debrisIdle(d);
+            bool onScreen = p.X + 48f >= level.Camera.Left && p.X - 48f <= level.Camera.Right && p.Y + 48f >= level.Camera.Top && p.Y - 48f <= level.Camera.Bottom + 180f;
+            if (skipped && (onScreen || i % 5 == 0 || i % 7 == 0)) wrong++;
+            checks++;
+        }
+
+        // WallBooster: never skipped when on-screen; skipped when far off-screen
+        for (int i = 0; i < 500; i++) {
+            level.Camera.Position = new(r.Next(-500, 500), r.Next(-500, 500));
+            var wb = (Celeste.WallBooster) RuntimeHelpers.GetUninitializedObject(typeof(Celeste.WallBooster));
+            var p = new Microsoft.Xna.Framework.Vector2(r.Next(-900, 900), r.Next(-900, 900));
+            wb.Position = p;
+            wb.Collider = new Monocle.Hitbox(8, 64);
+            SetField(wb, "<Scene>k__BackingField", level);
+            bool skipped = boosterOff(wb);
+            bool onScreen = p.X + 48f >= level.Camera.Left && p.X - 48f <= level.Camera.Right && p.Y + 64f + 48f >= level.Camera.Top && p.Y - 48f <= level.Camera.Bottom + 180f;
+            if (skipped && onScreen) wrong++;
+            checks++;
+        }
+
+        Console.WriteLine($"        {checks} off-screen cull checks, {wrong} wrong");
+        if (wrong > 0) throw new Exception("off-screen cull mismatch");
+    }
+}
+
+static class LoadingFastPathsTest {
+    const BindingFlags all = BindingFlags.Instance | BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic;
+
+    sealed class DummyContent : Celeste.Mod.ModContent {
+        protected override void Crawl() { }
+    }
+    sealed class DummyAsset : Celeste.Mod.ModAsset {
+        public DummyAsset(Celeste.Mod.ModContent s) : base(s) { }
+        protected override void Open(out Stream stream, out bool isSection) { stream = Stream.Null; isSection = false; }
+    }
+    sealed class CountingProcessor : Celeste.Mod.EverestMapDataProcessor {
+        public readonly List<string> Log = new();
+        readonly string tag;
+        readonly string[] handled;
+        public CountingProcessor(string tag, params string[] handled) { this.tag = tag; this.handled = handled; }
+        public override void Reset() { }
+        public override Dictionary<string, Action<Celeste.BinaryPacker.Element>> Init() {
+            var d = new Dictionary<string, Action<Celeste.BinaryPacker.Element>>();
+            foreach (string h in handled) {
+                string k = h;
+                d[k] = el => Log.Add($"{tag}:{k}:{el.Name}");
+            }
+            return d;
+        }
+        public override void End() { }
+    }
+    sealed class CustomRunProcessor : Celeste.Mod.EverestMapDataProcessor {
+        public readonly List<string> Log = new();
+        public override void Reset() { }
+        public override Dictionary<string, Action<Celeste.BinaryPacker.Element>> Init() => new();
+        public override void Run(string stepName, Celeste.BinaryPacker.Element el) => Log.Add($"custom:{stepName}:{el.Name}");
+        public override void End() { }
+    }
+    sealed class TestEntity3 : Monocle.Entity {
+        public readonly Celeste.EntityData Data; public readonly Celeste.EntityID Id;
+        public TestEntity3(Celeste.EntityData d, Microsoft.Xna.Framework.Vector2 off, Celeste.EntityID id) : base(d.Position + off) { Data = d; Id = id; }
+    }
+    sealed class TestEntity2 : Monocle.Entity {
+        public readonly Celeste.EntityData Data;
+        public TestEntity2(Celeste.EntityData d, Microsoft.Xna.Framework.Vector2 off) : base(d.Position + off) { Data = d; }
+    }
+    sealed class TestEntity0 : Monocle.Entity {
+        public static Monocle.Entity Load(Celeste.Level l, Celeste.LevelData ld, Microsoft.Xna.Framework.Vector2 off, Celeste.EntityData d) => new TestEntity0 { Position = off };
+    }
+
+    public static void Run() {
+        int checks = 0, wrong = 0;
+
+        // 1. MapDataFixup fast dispatch & RunEntities equivalence (standard + custom Run override)
+        var fixup = (Celeste.Mod.MapDataFixup) RuntimeHelpers.GetUninitializedObject(typeof(Celeste.Mod.MapDataFixup));
+        foreach (var f in typeof(Celeste.Mod.MapDataFixup).GetFields(all)) {
+            if (f.Name == "Processors") f.SetValue(fixup, new List<Celeste.Mod.EverestMapDataProcessor>());
+            else if (f.Name == "dispatch") f.SetValue(fixup, Activator.CreateInstance(f.FieldType));
+            else if (f.Name == "entityDispatch") f.SetValue(fixup, Activator.CreateInstance(f.FieldType, StringComparer.Ordinal));
+            else if (f.Name == "extraRun") f.SetValue(fixup, Activator.CreateInstance(f.FieldType));
+        }
+        var p1 = new CountingProcessor("p1", "entity:foo", "entity:strawberry", "level");
+        var p2 = new CountingProcessor("p2", "entity:foo", "entity:bar");
+        fixup.Add(p1);
+        fixup.Add(p2);
+        var runEntities = typeof(Celeste.Mod.MapDataFixup).GetMethod("RunEntities", all)!;
+        var eFoo = new Celeste.BinaryPacker.Element { Name = "foo" };
+        var eBar = new Celeste.BinaryPacker.Element { Name = "bar" };
+        var eIgnored = new Celeste.BinaryPacker.Element { Name = "jumpThru" };
+        var eBerry = new Celeste.BinaryPacker.Element { Name = "strawberry" };
+        runEntities.Invoke(fixup, [new List<Celeste.BinaryPacker.Element> { eFoo, eBar, eIgnored, eBerry }]);
+        fixup.Run("level", eFoo);
+        fixup.Run("unhandled", eIgnored);
+        if (string.Join("|", p1.Log) != "p1:entity:foo:foo|p1:entity:strawberry:strawberry|p1:level:foo") wrong++;
+        if (string.Join("|", p2.Log) != "p2:entity:foo:foo|p2:entity:bar:bar") wrong++;
+        checks += 2;
+
+        // Adding a processor with custom Run must invoke it while still skipping standard processors on unmatched entities
+        var custom = new CustomRunProcessor();
+        fixup.Add(custom);
+        runEntities.Invoke(fixup, [new List<Celeste.BinaryPacker.Element> { eIgnored, eBar }]);
+        if (string.Join("|", custom.Log) != "custom:entity:jumpThru:jumpThru|custom:entity:bar:bar") wrong++;
+        if (string.Join("|", p2.Log) != "p2:entity:foo:foo|p2:entity:bar:bar|p2:entity:bar:bar") wrong++;
+        checks += 2;
+
+        // 1b. BinaryPacker.Element Attr / HasAttr / AttrFloat case-insensitivity & fast lowercase miss
+        var bp = new Celeste.BinaryPacker.Element {
+            Name = "decal",
+            Attributes = new Dictionary<string, object> { ["color"] = "ff00ff", ["rotation"] = 90, ["mixedcase"] = "ok", ["flag"] = true }
+        };
+        if (!bp.HasAttr("color") || !bp.HasAttr("Color") || bp.HasAttr("depth") || bp.HasAttr("Depth")) wrong++;
+        if (bp.Attr("color") != "ff00ff" || bp.Attr("MixedCase") != "ok" || bp.Attr("missing", "def") != "def") wrong++;
+        if (bp.AttrFloat("rotation") != 90f || bp.AttrFloat("missing", 3.5f) != 3.5f || !bp.AttrBool("flag")) wrong++;
+        checks += 3;
+
+        // 2. Everest.Content TryAdd (span blacklist, O(1) children add, .meta tracking) + TryGet<T> fast & normalized paths
+        var src = new DummyContent { Name = "LoadingTestMod" };
+        bool okPng = Celeste.Mod.Everest.Content.TryAdd("Graphics/Atlases/Gameplay/test_fast_img.png", new DummyAsset(src));
+        bool okMeta = Celeste.Mod.Everest.Content.TryAdd("Graphics/Atlases/Gameplay/test_fast_img.meta.yaml", new DummyAsset(src));
+        bool rejCs = Celeste.Mod.Everest.Content.TryAdd("Code/Foo.cs", new DummyAsset(src));
+        bool rejHidden = Celeste.Mod.Everest.Content.TryAdd(".git/config.txt", new DummyAsset(src));
+        bool rejRoot = Celeste.Mod.Everest.Content.TryAdd("README.txt", new DummyAsset(src));
+        bool rejLoenn = Celeste.Mod.Everest.Content.TryAdd("Loenn/entities/foo.lua", new DummyAsset(src));
+        if (!okPng || !okMeta || rejCs || rejHidden || rejRoot || rejLoenn) wrong++;
+        checks += 6;
+
+        var hasMeta = typeof(Celeste.Mod.Everest.Content).GetMethod("HasMeta", all)!;
+        if (!(bool) hasMeta.Invoke(null, ["Graphics/Atlases/Gameplay/test_fast_img"])!) wrong++;
+        if ((bool) hasMeta.Invoke(null, ["Graphics/Atlases/Gameplay/does_not_exist"])!) wrong++;
+        bool gotDirect = Celeste.Mod.Everest.Content.TryGet<Microsoft.Xna.Framework.Graphics.Texture2D>("Graphics/Atlases/Gameplay/test_fast_img", out var a1);
+        bool gotNorm = Celeste.Mod.Everest.Content.TryGet<Microsoft.Xna.Framework.Graphics.Texture2D>("Graphics\\Atlases//Gameplay/./sub/../test_fast_img", out var a2);
+        if (!gotDirect || !gotNorm || !ReferenceEquals(a1, a2)) wrong++;
+        // Remove .meta and confirm HasMeta clears
+        Celeste.Mod.Everest.Content.TryAdd("Graphics/Atlases/Gameplay/test_fast_img.meta", null);
+        if ((bool) hasMeta.Invoke(null, ["Graphics/Atlases/Gameplay/test_fast_img"])!) wrong++;
+        Celeste.Mod.Everest.Content.TryAdd("Graphics/Atlases/Gameplay/test_fast_img", null);
+        checks += 6;
+
+        // 3. AreaData.ParseName cached tuple equivalence
+        var parseName = typeof(Celeste.AreaData).GetMethod("ParseName", all)!;
+        foreach (var (input, wantOrder, wantSide, wantName) in new (string, int?, Celeste.AreaMode, string)[] {
+            ("Celeste/1-ForsakenCity.bin", 1, Celeste.AreaMode.Normal, "ForsakenCity"),
+            ("SJ/0-Lobbies/4-Expert-B.bin", 4, Celeste.AreaMode.BSide, "Expert"),
+            ("1-B", null, Celeste.AreaMode.BSide, "1"),
+            ("foo\\bar\\3H-Summit", 3, Celeste.AreaMode.BSide, "Summit"),
+            ("9-Farewell", 9, Celeste.AreaMode.Normal, "Farewell"),
+        }) {
+            for (int pass = 0; pass < 2; pass++) {
+                object?[] p = [input, null, null, null];
+                parseName.Invoke(null, p);
+                if (!Equals(p[1], wantOrder) || !Equals(p[2], wantSide) || !Equals(p[3], wantName)) wrong++;
+                checks++;
+            }
+        }
+
+        // 4. Compiled custom entity factories (DynamicMethod) + StrawberryRegistry.TrackableContains
+        var ed = new Celeste.EntityData { Position = new(10, 20), ID = 7 };
+        var off = new Microsoft.Xna.Framework.Vector2(3, 4);
+        var eid = new Celeste.EntityID("r1", 7);
+        var c3 = (Func<Celeste.EntityData, Microsoft.Xna.Framework.Vector2, Celeste.EntityID, Monocle.Entity>)
+            typeof(Celeste.Mod.Everest.Loader).GetMethod("CompileEntityCtor3", all)!.Invoke(null, [typeof(TestEntity3).GetConstructor([typeof(Celeste.EntityData), typeof(Microsoft.Xna.Framework.Vector2), typeof(Celeste.EntityID)])!])!;
+        var e3 = (TestEntity3) c3(ed, off, eid);
+        if (e3.Position != new Microsoft.Xna.Framework.Vector2(13, 24) || !ReferenceEquals(e3.Data, ed) || e3.Id.ID != 7) wrong++;
+        var c2 = (Func<Celeste.EntityData, Microsoft.Xna.Framework.Vector2, Monocle.Entity>)
+            typeof(Celeste.Mod.Everest.Loader).GetMethod("CompileEntityCtor2", all)!.Invoke(null, [typeof(TestEntity2).GetConstructor([typeof(Celeste.EntityData), typeof(Microsoft.Xna.Framework.Vector2)])!])!;
+        var e2 = (TestEntity2) c2(ed, off);
+        if (e2.Position != new Microsoft.Xna.Framework.Vector2(13, 24) || !ReferenceEquals(e2.Data, ed)) wrong++;
+        var cg = (Func<Celeste.Level, Celeste.LevelData, Microsoft.Xna.Framework.Vector2, Celeste.EntityData, Monocle.Entity>)
+            typeof(Celeste.Mod.Everest.Loader).GetMethod("CompileEntityGen", all)!.Invoke(null, [typeof(TestEntity0).GetMethod("Load", all)!])!;
+        var eg = cg(null!, null!, off, ed);
+        if (eg.Position != off) wrong++;
+        var bNormal = new Celeste.BinaryPacker.Element { Name = "strawberry" };
+        var bMoon = new Celeste.BinaryPacker.Element { Name = "strawberry", Attributes = new Dictionary<string, object> { ["moon"] = true } };
+        var bOther = new Celeste.BinaryPacker.Element { Name = "spinner" };
+        if (!Celeste.Mod.StrawberryRegistry.TrackableContains(bNormal) || Celeste.Mod.StrawberryRegistry.TrackableContains(bMoon) || Celeste.Mod.StrawberryRegistry.TrackableContains(bOther)) wrong++;
+        checks += 6;
+
+        // 5. Everest.GetHookOwner fast path (non-Everest/non-MonoMod delegate assembly without StackTrace)
+        var getOwner = typeof(Celeste.Mod.Everest).GetMethod("GetHookOwner", all, [typeof(MethodBase), typeof(bool).MakeByRefType()])!;
+        object?[] ownerArgs = [typeof(LoadingFastPathsTest).GetMethod(nameof(Run), all)!, false];
+        var ownerAsm = (Assembly?) getOwner.Invoke(null, ownerArgs);
+        if (ownerAsm != typeof(LoadingFastPathsTest).Assembly) wrong++;
+        Celeste.Mod.Everest.LogDetours(Celeste.Mod.LogLevel.Debug);
+        checks += 2;
+
+        Console.WriteLine($"        {checks} loading fast-path checks, {wrong} wrong");
+        if (wrong > 0) throw new Exception("loading fast-path mismatch");
     }
 }

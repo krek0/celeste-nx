@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Buffers.Binary;
 using System.Collections.Concurrent;
 using System.Diagnostics;
@@ -15,7 +16,7 @@ namespace CelesteNX;
 internal sealed class MapReader {
     // Maps read but not used yet, in bytes of source: a parsed map takes several times that.
     // Trees which wait longer are copied by several collections.
-    private const long Ahead = 24 << 20;
+    private const long Ahead = 12 << 20;
     private const int Threads = 2;
     private readonly ConcurrentDictionary<object, Job> jobs = new(); // By ModAsset, or by path for the maps of the game itself.
     private readonly SemaphoreSlim room = new(0);
@@ -53,10 +54,35 @@ internal sealed class MapReader {
             if (Interlocked.Exchange(ref job.Taken, 1) != 0) continue;
             long start = Stopwatch.GetTimestamp();
             try {
-                byte[] content = job.Source is ModAsset asset ? asset.Data : File.ReadAllBytes((string) job.Source);
-                job.Size = content.Length;
-                Interlocked.Add(ref waiting, job.Size);
-                job.Root = Read(content);
+                byte[]? rented = null;
+                try {
+                    ReadOnlySpan<byte> span;
+                    if (job.Source is ModAsset asset) {
+                        using Stream s = asset.Stream;
+                        if (s is MemoryStream ms && ms.TryGetBuffer(out ArraySegment<byte> seg)) {
+                            span = seg.AsSpan();
+                        } else if (s.CanSeek) {
+                            int len = (int) s.Length;
+                            rented = ArrayPool<byte>.Shared.Rent(len);
+                            s.ReadExactly(rented, 0, len);
+                            span = rented.AsSpan(0, len);
+                        } else {
+                            byte[] content = asset.Data;
+                            span = content;
+                        }
+                    } else {
+                        using FileStream fs = File.OpenRead((string) job.Source);
+                        int len = (int) fs.Length;
+                        rented = ArrayPool<byte>.Shared.Rent(len);
+                        fs.ReadExactly(rented, 0, len);
+                        span = rented.AsSpan(0, len);
+                    }
+                    job.Size = span.Length;
+                    Interlocked.Add(ref waiting, job.Size);
+                    job.Root = Read(span);
+                } finally {
+                    if (rented != null) ArrayPool<byte>.Shared.Return(rented);
+                }
             } catch (Exception e) {
                 // The game reads it again itself and reports the problem as usual.
                 Logger.Verbose("CelesteNX", $"Map {(job.Source as ModAsset)?.PathVirtual ?? job.Source} left to the game: {e.Message}");
@@ -80,7 +106,9 @@ internal sealed class MapReader {
         return root;
     }
 
-    public static BinaryPacker.Element Read(byte[] content) {
+    public static BinaryPacker.Element Read(byte[] content) => Read(content.AsSpan());
+
+    public static BinaryPacker.Element Read(ReadOnlySpan<byte> content) {
         var reader = new Cursor(content);
         reader.String();
         string package = reader.String();

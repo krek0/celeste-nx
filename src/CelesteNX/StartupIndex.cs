@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Reflection;
+using System.Reflection.Emit;
 using System.Runtime;
 using Celeste.Mod;
 using Celeste;
@@ -28,8 +29,13 @@ internal sealed class StartupIndex {
     private readonly List<Hook> hooks = new();
     private readonly ConcurrentDictionary<string, ZipIndex?> indexes = new(StringComparer.Ordinal);
     private Action<VirtualTexture, int> setWidth = null!, setHeight = null!;
-    private Func<VirtualTexture, bool> shouldForceLazyLoad = null!;
-    private FieldInfo forceLazyLoad = null!, metadata = null!;
+    private Func<VirtualTexture, bool> shouldForceLazyLoad = null!, getForceLazyLoad = null!;
+    private Action<VirtualTexture, bool> setForceLazyLoad = null!;
+    private Func<VirtualTexture, ModAsset?> getMetadata = null!;
+    [ThreadStatic]
+    private static string? lastArchivePath;
+    [ThreadStatic]
+    private static ZipIndex? lastArchiveIndex;
     private readonly MapReader reader = new();
     private readonly List<string> used = new();
     private int hashHits, hashMisses, sizeHits, sizeMisses, maps;
@@ -55,8 +61,11 @@ internal sealed class StartupIndex {
             Type texture = typeof(VirtualTexture);
             setWidth = texture.GetProperty("Width", Any)!.GetSetMethod(true)!.CreateDelegate<Action<VirtualTexture, int>>();
             setHeight = texture.GetProperty("Height", Any)!.GetSetMethod(true)!.CreateDelegate<Action<VirtualTexture, int>>();
-            forceLazyLoad = texture.GetField("_Texture_ForceLazyLoad", Any) ?? throw new MissingFieldException("_Texture_ForceLazyLoad");
-            metadata = texture.GetField("Metadata", Any) ?? throw new MissingFieldException("Metadata");
+            FieldInfo forceField = texture.GetField("_Texture_ForceLazyLoad", Any) ?? throw new MissingFieldException("_Texture_ForceLazyLoad");
+            FieldInfo metaField = texture.GetField("Metadata", Any) ?? throw new MissingFieldException("Metadata");
+            getForceLazyLoad = MakeGetter<VirtualTexture, bool>(forceField);
+            setForceLazyLoad = MakeSetter<VirtualTexture, bool>(forceField);
+            getMetadata = MakeGetter<VirtualTexture, ModAsset?>(metaField);
             shouldForceLazyLoad = typeof(Everest.Events.VirtualTexture).GetMethod("OnShouldForceLazyLoad", Any)!
                 .CreateDelegate<Func<VirtualTexture, bool>>();
             return new Hook(texture.GetMethod("Preload", Any, new[] { typeof(bool) })!,
@@ -141,19 +150,45 @@ internal sealed class StartupIndex {
 
     private static string IndexPath(string archive) => Path.Combine(Folder, Path.GetFileName(archive) + ".idx");
 
-    private ZipIndex? Get(string archive) => indexes.GetOrAdd(archive, static path => {
-        try {
-            using var hasher = XXHash64.Create();
-            ZipIndex? index = ZipIndex.Identify(path, hasher);
-            if (index == null) return null;
-            try { index.Read(IndexPath(path)); }
-            catch (Exception e) { Logger.Warn("CelesteNX", $"Unreadable index for {path}, rebuilding it: {e.Message}"); }
-            return index;
-        } catch (Exception e) {
-            Logger.Warn("CelesteNX", $"Cannot index {path}: {e.Message}");
-            return null;
-        }
-    });
+    private static Func<TTarget, TValue> MakeGetter<TTarget, TValue>(FieldInfo field) {
+        var dm = new DynamicMethod("get_" + field.Name, typeof(TValue), [typeof(TTarget)], typeof(TTarget), true);
+        ILGenerator il = dm.GetILGenerator();
+        il.Emit(OpCodes.Ldarg_0);
+        il.Emit(OpCodes.Ldfld, field);
+        il.Emit(OpCodes.Ret);
+        return dm.CreateDelegate<Func<TTarget, TValue>>();
+    }
+
+    private static Action<TTarget, TValue> MakeSetter<TTarget, TValue>(FieldInfo field) {
+        var dm = new DynamicMethod("set_" + field.Name, typeof(void), [typeof(TTarget), typeof(TValue)], typeof(TTarget), true);
+        ILGenerator il = dm.GetILGenerator();
+        il.Emit(OpCodes.Ldarg_0);
+        il.Emit(OpCodes.Ldarg_1);
+        il.Emit(OpCodes.Stfld, field);
+        il.Emit(OpCodes.Ret);
+        return dm.CreateDelegate<Action<TTarget, TValue>>();
+    }
+
+    private ZipIndex? Get(string archive) {
+        if (ReferenceEquals(lastArchivePath, archive) || lastArchivePath == archive)
+            return lastArchiveIndex;
+        ZipIndex? result = indexes.GetOrAdd(archive, static path => {
+            try {
+                using var hasher = XXHash64.Create();
+                ZipIndex? index = ZipIndex.Identify(path, hasher);
+                if (index == null) return null;
+                try { index.Read(IndexPath(path)); }
+                catch (Exception e) { Logger.Warn("CelesteNX", $"Unreadable index for {path}, rebuilding it: {e.Message}"); }
+                return index;
+            } catch (Exception e) {
+                Logger.Warn("CelesteNX", $"Cannot index {path}: {e.Message}");
+                return null;
+            }
+        });
+        lastArchivePath = archive;
+        lastArchiveIndex = result;
+        return result;
+    }
 
     private byte[] GetChecksum(orig_GetChecksum orig, string path) {
         // Only installed archives: a file that was just downloaded must really be read.
@@ -196,7 +231,7 @@ internal sealed class StartupIndex {
     private bool Preload(orig_Preload orig, VirtualTexture self, bool force) {
         if (self.Path is { } path && (path.EndsWith(".data", StringComparison.Ordinal) || path.EndsWith(".png", StringComparison.Ordinal)))
             return PreloadContent(orig, self, force);
-        if (metadata.GetValue(self) is not ZipModAsset { Format: "png" } asset || !string.IsNullOrEmpty(self.Path) ||
+        if (getMetadata(self) is not ZipModAsset { Format: "png" } asset || !string.IsNullOrEmpty(self.Path) ||
             Get(asset.Source.Path) is not { } index) return orig(self, force);
         if (!index.Sizes.TryGetValue(asset.Path, out var size)) {
             bool loaded = orig(self, force);
@@ -213,8 +248,8 @@ internal sealed class StartupIndex {
     // Same decisions as Everest's Preload, minus opening the image.
     private bool Known(VirtualTexture self, bool force, (int Width, int Height) size) {
         bool lazy = false;
-        if (!force) forceLazyLoad.SetValue(self, lazy = shouldForceLazyLoad(self));
-        else lazy = (bool) forceLazyLoad.GetValue(self)!;
+        if (!force) setForceLazyLoad(self, lazy = shouldForceLazyLoad(self));
+        else lazy = getForceLazyLoad(self);
         if (!CoreModule.Settings.LazyLoading && !lazy && !force) return false;
         setWidth(self, size.Width);
         setHeight(self, size.Height);

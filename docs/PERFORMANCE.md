@@ -4,17 +4,18 @@ Measured on a console in the hands, at its usual 1020 MHz, with the 52 mods of S
 
 | | First version | Now |
 |---|---|---|
-| Title, counted from the first mod | 156 s | 29 s (35 s from the launch) |
+| Title, counted from the first mod | 156 s | 24 s (30 s from the launch) |
 | Beginner lobby, loading | 39 s | 7 s |
+| Expert lobby, loading | | 3.9 s |
 | Beginner lobby | 7 frames per second | 60 |
 | Expert lobby | | 46, and 60 with the automatic speed |
-| Hydro, the heaviest room | 10 | 41, and 60 with the automatic speed |
+| Hydro, the heaviest room | 10 | 45, and 60 with the automatic speed |
 
 ## What pays
 
 **Files compiled ahead of time.** crossgen2 with a code generator that knows the console (`LIBNX_AOT_POLLS`: long loops let the garbage collector
 stop them). The game and FNA are compiled without inlining, or a hook on a small method would be missed by its callers. Mods are
-not prepared: Everest rewrites each new one once, on the console, in 0.6 s on average. The first start with 52 new mods takes 1 min 10, the next ones 33 to 35 s.
+not prepared: Everest rewrites each new one once, on the console, in 0.6 s on average. The first start with 52 new mods takes 1 min 10, the next ones about 30 s from launch (24 s from the first mod).
 It was 3 min 36: for each mod, Everest made the same assembly of rules again (now made once, only its number changes) and wrote the result in
 thousands of small pieces (now in one). The files of the game are the same bytes on every computer (`app/Stable.cs`): an update that does not
 change Everest keeps this work.
@@ -64,14 +65,24 @@ Only the part that is asked for is read (`ContentExtensions`, `OPENGL_GetTexture
 **Videos.** The game asks for a picture of a video when it has to show it, and waits while it is decoded: 22 frames per second in a room with a video of 1280x720. The next two are now made
 on the other cores (`host/video.c`). Four maps of Secret Santa 2026: 56 then 60 frames per second, 57 then 60, 38 then 49, 22 then 59. `tests/run.py video=FOLDER` compares pictures, sound and end with the plain library.
 
+**Startup and map loading fast paths.** Measured on Switch with Strawberry Jam (52 mods, 159 maps, 3,522 rooms, 549,431 entities): warm boot from the first mod to the title dropped from 27.2 s to 23.7 s (`DONE LOADING`: 15.6 s to 13.2 s; `GFX LOAD`: 2.80 s to 1.99 s; `DIALOG LOAD`: 3.44 s to 2.36 s; `LEVELS LOAD`: 8.68 s to 6.44 s; `Hooks applied`: 2.15 s to 1.71 s; boot GC pauses: 3.7 s to 2.7 s; boot allocations: 2,013 MB to 1,777 MB), and first-entry `4-Expert` loading dropped from 4.4 s to 3.9 s (`Extended Variant Mode` hook registration from 691 ms to 475 ms).
+- `Everest.Content.TryAdd` and `TryGet<T>` (`patches/everest.patch`): replaced O(M) `Children.IndexOf(null)` linear scans on newly added directory entries with O(1) append, eliminated per-entry `Split`/extension allocations with span checks, added a lock-free `.meta` base-path index for `ModAsset.TryGetMeta`/`GetSharedMeta` (skipping 44,109 missing `.meta` lookups during `GFX LOAD`), and added a zero-allocation fast path in `TryGet<T>` for normalized paths.
+- `Everest.Loader` and `Everest.cs`: pre-opens mod `.zip` archives and reads `everest.yaml`/`.everestignore` on worker threads in `LoadAuto` while preserving exact alphabetical load order (`55/55` hits, `0 ms` wait); resolves `GetHookOwner` directly from `DetourInfo.Entry`/`ILHookInfo.ManipulatorMethod` instead of unwinding `new StackTrace()` on 2,000+ hooks, and defers `_DetourLog` formatting until `LogDetours` is called; guards `ProcessAssembly` attribute queries with `IsClass` + `IsDefined(..., false)` and replaces reflection `ConstructorInfo.Invoke` / `MethodInfo.Invoke` in `EntityLoaders` with lazily compiled `DynamicMethod` factories.
+- `MapDataFixup`, `CoreMapDataProcessor`, `AreaData`, `BinaryPacker`, `LevelData`, `SwitchValues`, `MapData`: fixed `MapDataFixup` indexing (which was previously disabled on every map because `CoreMapDataProcessor` overrides `Run`), added per-room `RunEntities` dispatch (`fixup` dropped from >1.74 s to 0.65 s), made `AreaData.Load` deduplication and mode merging O(N) with cached `ParseName` tuples, skipped redundant `ToLowerInvariant()` + second dictionary lookups on lowercase misses in `BinaryPacker.Element`, checked `StrawberryRegistry.TrackableContains(name)` before `AttrBool("moon")`, added a 1,024-entry lock-free `[ThreadStatic]` direct-mapped cache + flat array comparison in `SwitchValues.Share`, a 256-entry reference cache for `LevelData.Intern`, direct numeric unboxing in `CreateEntityData`, and LPT (longest-processing-time-first) room scheduling in `MapData.BuildLevels` (Graham, *SIAM J. Appl. Math.* 1969).
+- `StartupIndex`, `MapReader`, `HotMethods`: replaced `FieldInfo.GetValue`/`SetValue` reflection in `StartupIndex.Preload` (44,109 calls) with compiled `DynamicMethod` accessors and a thread-local archive cache; lowered `MapReader` lookahead buffer to 12 MB with `ArrayPool<byte>` / zero-copy `MemoryStream` reads; paused `HotMethods` background JIT and deferred its SD card writes during `LevelLoader` so map transitions do not stall on SD writes. `tests/hooks` (`LoadingFastPathsTest`) and `tests/dictionary` verify all fast paths on PC.
+
 **The garbage collector.** Server mode with three heaps, regions of 1 MB: with larger ones, a full collection stopped the game for more than a second.
 `GentleCollect` chooses when: behind a loading screen, not just after it. Dictionaries with the same content share it (277 MB less at the title).
 .NET measured how full its memory was by the highest place ever used, not by what is used: after a large map it saw 97 % with a third of it free, and a small
 collection at a death could become a full one that stops the game for 0.5 s. It now counts what is really taken (`patches/coreclr.patch`).
 
-**Doing nothing for what does nothing.** Lists of the objects that have something to do (`BusyEntities`), far triggers and colliders skipped before any test
+**Doing nothing for what does nothing.** Lists of the objects that have something to do (`BusyEntities`, including `SkinModHelperPlus` compatibility via `LegacyHook.HookAssemblies`), far triggers and colliders skipped before any test
 (`TriggerCheck`), pictures out of the screen dropped before any computation (FNA), blocks that did not change left alone (`Untouched`).
 Each of these looks at the hooks of the mods and turns itself off when one of them needs the plain code.
+- **2D uniform spatial grid (Compressed Sparse Row)** in `TriggerCheck` (Teschner et al., *VMV* 2003; Ericson, *Real-Time Collision Detection*, ch. 7, 2004): reduces O(N) per-update scans of up to 1,666 triggers (1.12 ms/update on Expert lobby) and 1,726 `PlayerCollider` components (0.58 ms/update on Hydro) to O(1) 128x128 px cell lookups (-86 % trigger checks, -90 % `PlayerCollider` checks), preserving exact list order and multi-round re-evaluation when a callback moves the player. `tests/hooks` checks randomized static and moving triggers and colliders against brute force.
+- **View-frustum CPU culling** (Clark, *CACM* 1976): `BusyEntities` and `ComponentList.Render` skip off-screen `Decal`, pure `Image`/`Sprite` entities, `Spikes` (0.95 ms/frame on Hydro for 1,312 spikes), `HangingLamp` (0.66 ms/frame on Expert lobby), and `Image`/`Sprite` components using `SpriteBatch.TryGetViewBoundsEXT`; `LightingCull` filters `LightOcclude`/`EffectCutout` against the dirty-light union AABB and culls off-screen `BloomPoint`s; `CullHelper.IsRectangleVisible` caches camera bounds; `ReflectionTentacles` checks visibility before returning cached vertices and culls individual off-screen tentacles inside `UpdateVertices` (1.30 ms/frame on Hydro); `OffscreenEntities.cs` skips `DustEdges.BeforeRender` when no `DustEdge` is in view, skips idle off-screen `FloatingDebris.Update`, and skips off-screen `WallBooster` visual sprite updates while keeping `idleSfx`. `tests/hooks` checks randomized camera/entity bounds (`CullHelperCacheTest`, `OffscreenEntitiesTest`).
+- **64-bit type-hierarchy Bloom filter** on `ComponentList.Get<T>()` (Bloom, *CACM* 1970) in `TypeLookup.cs` / `ComponentList.cs`: rejects negative `Get<T>()` lookups in O(1) without scanning the component list.
+- Together (measured on Switch locked at 1020/307/1331 MHz with Strawberry Jam + SkinModHelperPlus): `4-Expert lobby1` went from 21.8 fps (935/1000 late) to 35.5 fps avg (steady 43.6-45.8 fps, 500/1000 late), and `f3_01-Hydro` from 31.5 fps (min 23, max frame 81 ms, 819/1000 late) to 44.9 fps avg (min 38, peaks 48.4 fps, 323/1000 late). With adaptive clocks (`FasterInHeavyRooms: true`), `f3_01-Hydro` holds 59.9-60.0 fps even at 1428/307/1600 MHz (13.6-14.4 ms total CPU at 1581 MHz, 0/901 late), and `4-Expert lobby1` reaches 59.2-60.5 fps steady (avg 55.5-55.9 fps, max frame 52-84 ms vs 92 ms before).
 
 **Hooks.** MonoMod applies the hooks of all the mods on a method at once instead of each time one is added (`LoadGroup`, `GroupedHooks`), and calls are direct.
 With 136 mods, most of the time to enter a map was still there. There are now four such moments: the start of the loading, just before the first room is made, its end, and the exit of a map (including `LevelExit.Begin` and `OverworldLoader` construction, which cut the menu-return freeze on Secret Santa 2024 from 1.72-1.75 s to 0.95 s).
@@ -211,6 +222,12 @@ Each was measured, then removed.
 - Link-time optimization and `-O3` for the native code: it is less than 9 % of the main thread.
 - Parent-class bitmask in `CastHelpers.IsInstanceOfClass` (`MethodTableAuxiliaryData`): no gain on `the-zone` (47.1 to 50.5 fps vs 47.6 to 48.9; `IsInstanceOfClass` stayed at 2.3 ms per frame), because reading `AuxiliaryData` adds an extra pointer chase for short class chains.
 - Inlining `VirtualMap<T>.orig_get_Item` into `patch_VirtualMap<T>.get_Item`: no measurable gain on `SecretSanta2024/1-Easy/skqw` loading (5.86 s vs 5.67-5.75 s), because `Autotiler.CheckTile` hooks and 2D segment division dominate.
+- Selective AOT inlining (`DOTNET_JitNoInline=2` in CoreCLR crossgen2): 0.0 ms gain on Strawberry Jam `4-Expert` (21.7 vs 21.8 fps) and `f3_01-Hydro` (31.5 vs 31.5 fps) because hot game methods are re-JITed by MonoMod at runtime and ReadyToRun blocks cross-assembly CoreLib inlining without `--inputbubble`.
+- 2D spatial grid on `Collide.First`/`All` for `Solid` and `JumpThru`: ~10 queries/update on ~210 solids (~0.015 ms saved), offset by per-frame sync and platform move hooks.
+- Intrusive O(1) inline `DynamicData.For` slot on `Entity`/`Component`/`Scene`/`Session`: 94 % hit rate (13,824 inline vs 828 CWT hits in 10 s), but only ~23 calls/update (< 0.001 ms/update).
+- Direct-mapped string-reference cache on `Session.GetFlag(string)` (using `.NET 10` `HashSet` `(_version, _count, _freeCount)`): 67 % hit rate (97,510 of 144,587 in 10 s), ~240 calls/update (< 0.005 ms/update).
+- SoA `baseReach` + ARM64 NEON `Vector128<float>` decal culling in `BusyEntities.DrawnMost`: < 0.05 ms/frame, within run-to-run noise.
+- Far-actor shortcut on `Solid.MoveHExact`/`MoveVExact`: verified on PC (1,000 randomized moves, 0 mismatches), but disabled in practice on Strawberry Jam because both `CommunalHelper` and `EeveeHelper` install IL hooks on `Solid.MoveHExact` and `Solid.MoveVExact`.
 
 ## What is left
 

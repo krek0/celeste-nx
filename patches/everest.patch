@@ -1,3 +1,48 @@
+diff --git a/Celeste.Mod.mm/Mod/Core/CoreMapDataProcessor.cs b/Celeste.Mod.mm/Mod/Core/CoreMapDataProcessor.cs
+index b8d54506b21f8729197a78c82fb8a6c7136ed854..0f217e8af9facb3a729c6b0745e69a4d80007ef8 100644
+--- a/Celeste.Mod.mm/Mod/Core/CoreMapDataProcessor.cs
++++ b/Celeste.Mod.mm/Mod/Core/CoreMapDataProcessor.cs
+@@ -136,14 +136,25 @@ namespace Celeste.Mod.Core {
+                 { "level", level => {
+                     // lvl_ was optional before Celeste 1.2.5.0 made it mandatory.
+                     // Certain level "tags" are supported as very early mods used them.
+-                    LevelTags = level.Attr("name").Split(':');
++                    string rawName = level.Attr("name");
++                    LevelTags = rawName.IndexOf(':') >= 0 ? rawName.Split(':') : new[] { rawName };
+                     LevelName = LevelTags[0];
+-                    if (LevelName.StartsWith("lvl_"))
++                    if (LevelName.StartsWith("lvl_", StringComparison.Ordinal)) {
+                         LevelName = LevelName.Substring(4);
+-                    level.SetAttr("name", "lvl_" + LevelName);
++                        if (LevelTags.Length > 1)
++                            level.SetAttr("name", "lvl_" + LevelName);
++                    } else {
++                        level.SetAttr("name", "lvl_" + LevelName);
++                    }
+ 
+-                    BinaryPacker.Element entities = level.Children.FirstOrDefault(el => el.Name == "entities");
+-                    BinaryPacker.Element triggers = level.Children.FirstOrDefault(el => el.Name == "triggers");
++                    BinaryPacker.Element entities = null;
++                    BinaryPacker.Element triggers = null;
++                    List<BinaryPacker.Element> levelChildren = level.Children;
++                    for (int i = 0; i < levelChildren.Count; i++) {
++                        BinaryPacker.Element el = levelChildren[i];
++                        if (entities == null && el.Name == "entities") entities = el;
++                        else if (triggers == null && el.Name == "triggers") triggers = el;
++                    }
+ 
+                     // Celeste 1.2.5.0 optimizes BinaryPacker (null instead of empty lists),
+                     // which causes some issues where the game still expects an empty list.
+@@ -254,8 +265,7 @@ namespace Celeste.Mod.Core {
+                     }
+ 
+                     // then, auto-assign strawberries and cassettes to checkpoints.
+-                    foreach (BinaryPacker.Element entity in levelChild.Children)
+-                        Context.Run("entity:" + entity.Name, entity);
++                    Context.RunEntities(levelChild.Children);
+                 } },
+ 
+                 { "entity:cassette", entity => {
 diff --git a/Celeste.Mod.mm/Mod/Core/CoreModule.cs b/Celeste.Mod.mm/Mod/Core/CoreModule.cs
 index b972664391fd86087988abff669a0acc49926a60..20ce5a4fde13bdb44f50093c6a1119cbe4f1d918 100644
 --- a/Celeste.Mod.mm/Mod/Core/CoreModule.cs
@@ -166,7 +211,7 @@ index cc37aeaaa86a98185f8ec269a6b660dd0a96751a..08f1f8484ac1d9bc4cf017a02d1c363e
  
              Texture2D output = new Texture2D(Celeste.Instance.GraphicsDevice, input.Width, input.Height);
 diff --git a/Celeste.Mod.mm/Mod/Everest/Everest.Content.cs b/Celeste.Mod.mm/Mod/Everest/Everest.Content.cs
-index 676002176e17db8e3701cb13a34daadbe1dc4253..86bb3ae693ed06ac5321b3d876d7f6155e8e1464 100644
+index 676002176e17db8e3701cb13a34daadbe1dc4253..39bee0608792fe4f814066abd553b6e27d5a3063 100644
 --- a/Celeste.Mod.mm/Mod/Everest/Everest.Content.cs
 +++ b/Celeste.Mod.mm/Mod/Everest/Everest.Content.cs
 @@ -380,11 +380,22 @@ namespace Celeste.Mod {
@@ -216,6 +261,275 @@ index 676002176e17db8e3701cb13a34daadbe1dc4253..86bb3ae693ed06ac5321b3d876d7f615
              lock (zip) {
                  base.Dispose(disposing);
                  zip.Dispose();
+@@ -442,6 +459,14 @@ namespace Celeste.Mod {
+             /// </summary>
+             public readonly static Dictionary<string, ModAsset> Map = new Dictionary<string, ModAsset>();
+ 
++            // Base paths (without ".meta") that have a corresponding ".meta" entry in Map.
++            // Checked lock-free by ModAsset.TryGetMeta / GetSharedMeta before allocating PathVirtual + ".meta".
++            private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, byte> _MetaBasePaths =
++                new System.Collections.Concurrent.ConcurrentDictionary<string, byte>(StringComparer.Ordinal);
++
++            internal static bool HasMeta(string pathVirtual) =>
++                pathVirtual != null && _MetaBasePaths.ContainsKey(pathVirtual);
++
+             // Used to blacklists assets for ingest
+             internal readonly static HashSet<string> BlacklistRootFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase) {
+                 "changelog", "credits", "documentation", "FAQ", "LICENSE", "README"
+@@ -513,28 +538,52 @@ namespace Celeste.Mod {
+             /// <param name="metadata">The resulting mod asset meta object.</param>
+             /// <param name="includeDirs">Whether to include directories or not.</param>
+             /// <returns>True if a mapping for the given path is present, false otherwise.</returns>
++            private static bool NeedsPathNormalize(string path) {
++                if (string.IsNullOrEmpty(path))
++                    return false;
++                int len = path.Length;
++                if (path[0] == '/' || path[len - 1] == '/')
++                    return true;
++                for (int i = 0; i < len; i++) {
++                    char c = path[i];
++                    if (c == '\\')
++                        return true;
++                    if (c == '/' && i + 1 < len && path[i + 1] == '/')
++                        return true;
++                    if (c == '.' && (i == 0 || path[i - 1] == '/')) {
++                        if (i + 1 == len || path[i + 1] == '/')
++                            return true;
++                        if (path[i + 1] == '.' && (i + 2 == len || path[i + 2] == '/'))
++                            return true;
++                    }
++                }
++                return false;
++            }
++
+             public static bool TryGet<T>(string path, out ModAsset metadata, bool includeDirs = false) {
+-                path = path.Replace('\\', '/');
++                if (NeedsPathNormalize(path)) {
++                    path = path.Replace('\\', '/');
+ 
+-                List<string> parts = new List<string>(path.Split(DirSplit, StringSplitOptions.RemoveEmptyEntries));
+-                for (int i = 0; i < parts.Count; i++) {
+-                    string part = parts[i];
++                    List<string> parts = new List<string>(path.Split(DirSplit, StringSplitOptions.RemoveEmptyEntries));
++                    for (int i = 0; i < parts.Count; i++) {
++                        string part = parts[i];
+ 
+-                    if (part == "..") {
+-                        parts.RemoveAt(i);
+-                        parts.RemoveAt(i - 1);
+-                        i -= 2;
+-                        continue;
+-                    }
++                        if (part == "..") {
++                            parts.RemoveAt(i);
++                            parts.RemoveAt(i - 1);
++                            i -= 2;
++                            continue;
++                        }
+ 
+-                    if (part == ".") {
+-                        parts.RemoveAt(i);
+-                        i -= 1;
+-                        continue;
++                        if (part == ".") {
++                            parts.RemoveAt(i);
++                            i -= 1;
++                            continue;
++                        }
+                     }
+-                }
+ 
+-                path = string.Join("/", parts);
++                    path = string.Join("/", parts);
++                }
+ 
+                 lock (Map)
+                     if (Map.TryGetValue(path, out metadata) && metadata != null && metadata.Type == typeof(T))
+@@ -555,20 +604,101 @@ namespace Celeste.Mod {
+                 return null;
+             }
+ 
++            private static bool IsBlacklistedExtension(ReadOnlySpan<char> ext) {
++                if (ext.IsEmpty) return false;
++                if (BlacklistExtensions.Count != 7) return BlacklistExtensions.Contains(ext.ToString());
++                return ext.Equals(".cs", StringComparison.OrdinalIgnoreCase)
++                    || ext.Equals(".csproj", StringComparison.OrdinalIgnoreCase)
++                    || ext.Equals(".md", StringComparison.OrdinalIgnoreCase)
++                    || ext.Equals(".pdb", StringComparison.OrdinalIgnoreCase)
++                    || ext.Equals(".sln", StringComparison.OrdinalIgnoreCase)
++                    || ext.Equals(".yaml-backup", StringComparison.OrdinalIgnoreCase)
++                    || ext.Equals(".gitignore", StringComparison.OrdinalIgnoreCase);
++            }
++
++            private static bool IsBlacklistedRootFile(ReadOnlySpan<char> name) {
++                if (BlacklistRootFiles.Count != 6) return BlacklistRootFiles.Contains(name.ToString());
++                return name.Equals("changelog", StringComparison.OrdinalIgnoreCase)
++                    || name.Equals("credits", StringComparison.OrdinalIgnoreCase)
++                    || name.Equals("documentation", StringComparison.OrdinalIgnoreCase)
++                    || name.Equals("FAQ", StringComparison.OrdinalIgnoreCase)
++                    || name.Equals("LICENSE", StringComparison.OrdinalIgnoreCase)
++                    || name.Equals("README", StringComparison.OrdinalIgnoreCase);
++            }
++
++            private static bool IsBlacklistedRootFolder(ReadOnlySpan<char> seg) {
++                if (BlacklistRootFolders.Count != 2) return BlacklistRootFolders.Contains(seg.ToString());
++                return seg.Equals("Ahorn", StringComparison.OrdinalIgnoreCase)
++                    || seg.Equals("Loenn", StringComparison.OrdinalIgnoreCase);
++            }
++
++            private static bool IsBlacklistedFolder(ReadOnlySpan<char> seg) {
++                if (BlacklistFolders.Count != 3) return BlacklistFolders.Contains(seg.ToString());
++                return seg.Equals("lib-stripped", StringComparison.OrdinalIgnoreCase)
++                    || seg.Equals("__MACOSX", StringComparison.OrdinalIgnoreCase)
++                    || seg.Equals("obj", StringComparison.OrdinalIgnoreCase);
++            }
++
++            private static string InternFormat(ReadOnlySpan<char> extNoDot) {
++                if (extNoDot.Equals("png", StringComparison.Ordinal)) return "png";
++                if (extNoDot.Equals("bin", StringComparison.Ordinal)) return "bin";
++                if (extNoDot.Equals("yaml", StringComparison.Ordinal)) return "yaml";
++                if (extNoDot.Equals("yml", StringComparison.Ordinal)) return "yml";
++                if (extNoDot.Equals("txt", StringComparison.Ordinal)) return "txt";
++                if (extNoDot.Equals("xml", StringComparison.Ordinal)) return "xml";
++                if (extNoDot.Equals("dll", StringComparison.Ordinal)) return "dll";
++                if (extNoDot.Equals("bank", StringComparison.Ordinal)) return "bank";
++                if (extNoDot.Equals("lua", StringComparison.Ordinal)) return "lua";
++                if (extNoDot.Equals("json", StringComparison.Ordinal)) return "json";
++                if (extNoDot.Equals("fnt", StringComparison.Ordinal)) return "fnt";
++                if (extNoDot.Equals("obj", StringComparison.Ordinal)) return "obj";
++                if (extNoDot.Equals("export", StringComparison.Ordinal)) return "export";
++                if (extNoDot.Equals("meta", StringComparison.Ordinal)) return "meta";
++                return string.Intern(extNoDot.ToString());
++            }
++
+             public static bool TryAdd(string path, ModAsset metadata) {
+-                path = path.Replace('\\', '/');
++                if (path.IndexOf('\\') >= 0)
++                    path = path.Replace('\\', '/');
+ 
+-                string filename = Path.GetFileNameWithoutExtension(path);
+-                if (filename.StartsWith(".") || BlacklistExtensions.Contains(Path.GetExtension(path)))
+-                    return false;
++                ReadOnlySpan<char> pathSpan = path.AsSpan();
++                int lastSlash = pathSpan.LastIndexOf('/');
++                ReadOnlySpan<char> fileNameSpan = lastSlash >= 0 ? pathSpan[(lastSlash + 1)..] : pathSpan;
++                int lastDot = fileNameSpan.LastIndexOf('.');
++                ReadOnlySpan<char> filenameWithoutExt = lastDot >= 0 ? fileNameSpan[..lastDot] : fileNameSpan;
++                ReadOnlySpan<char> extension = (lastDot >= 0 && lastDot < fileNameSpan.Length - 1) ? fileNameSpan[lastDot..] : ReadOnlySpan<char>.Empty;
+ 
+-                string[] pathSplit = path.Split(DirSplit, StringSplitOptions.RemoveEmptyEntries);
+-                if (pathSplit.Length == 1 && BlacklistRootFiles.Contains(filename))
++                if (filenameWithoutExt.Length > 0 && filenameWithoutExt[0] == '.')
++                    return false;
++                if (IsBlacklistedExtension(extension))
+                     return false;
+ 
+-                for (int i = 0; i < pathSplit.Length - 1; i++) {
+-                    if (pathSplit[i].StartsWith(".") || BlacklistFolders.Contains(pathSplit[i]) || (i == 0 && BlacklistRootFolders.Contains(pathSplit[0])))
+-                        return false;
++                // Walk non-empty '/'-separated segments without allocating Split().
++                int segIndex = 0;
++                int pos = 0;
++                int len = pathSpan.Length;
++                while (pos < len) {
++                    while (pos < len && pathSpan[pos] == '/')
++                        pos++;
++                    if (pos >= len)
++                        break;
++                    int next = pathSpan[pos..].IndexOf('/');
++                    int end = next >= 0 ? pos + next : len;
++                    // Check if another non-empty segment follows.
++                    int probe = end;
++                    while (probe < len && pathSpan[probe] == '/')
++                        probe++;
++                    bool isLast = probe >= len;
++                    ReadOnlySpan<char> seg = pathSpan[pos..end];
++                    if (isLast) {
++                        if (segIndex == 0 && IsBlacklistedRootFile(filenameWithoutExt))
++                            return false;
++                    } else {
++                        if (seg[0] == '.' || IsBlacklistedFolder(seg) || (segIndex == 0 && IsBlacklistedRootFolder(seg)))
++                            return false;
++                    }
++                    segIndex++;
++                    pos = probe;
+                 }
+ 
+                 if (metadata != null &&
+@@ -598,21 +728,26 @@ namespace Celeste.Mod {
+                         Map.Remove(path);
+                         if (prefix != null)
+                             Map.Remove($"{prefix}:/{path}");
++                        if (path.EndsWith(".meta", StringComparison.Ordinal))
++                            _MetaBasePaths.TryRemove(path[..^5], out _);
+ 
+                     } else {
+-                        if (Map.TryGetValue(path, out ModAsset existing) && existing != null && existing.Source != metadata.Source && !existing.Type.IsSubclassOf(typeof(AssetTypeNonConflict))) {
+-                            Logger.Warn("content", $"CONFLICT for asset path {path} ({existing?.Source?.Name ?? "???"} vs {metadata?.Source?.Name ?? "???"})");
++                        if (metadataPrev != null && metadataPrev.Source != metadata.Source && !metadataPrev.Type.IsSubclassOf(typeof(AssetTypeNonConflict))) {
++                            Logger.Warn("content", $"CONFLICT for asset path {path} ({metadataPrev?.Source?.Name ?? "???"} vs {metadata?.Source?.Name ?? "???"})");
+                         }
+ 
+                         Map[path] = metadata;
+                         if (prefix != null)
+                             Map[$"{prefix}:/{path}"] = metadata;
++                        if (path.EndsWith(".meta", StringComparison.Ordinal))
++                            _MetaBasePaths.TryAdd(path[..^5], 0);
+                     }
+ 
+                     // If we're not already the highest level shadow "node"...
+                     if (path != "") {
+                         // Add directories automatically.
+-                        string pathDir = Path.GetDirectoryName(path).Replace('\\', '/');
++                        int dirSlash = path.LastIndexOf('/');
++                        string pathDir = dirSlash > 0 ? path.Substring(0, dirSlash) : (dirSlash == 0 ? "/" : "");
+                         if (!Map.TryGetValue(pathDir, out ModAsset metadataDir)) {
+                             metadataDir = new ModAssetBranch {
+                                 PathVirtual = pathDir,
+@@ -621,8 +756,9 @@ namespace Celeste.Mod {
+                             Add(pathDir, metadataDir);
+                         }
+                         // If a previous mapping exists, replace it in the shadow structure.
++                        // Avoid O(M) linear scan for null when adding a brand new asset.
+                         lock (metadataDir.Children) {
+-                            int metadataPrevIndex = metadataDir.Children.IndexOf(metadataPrev);
++                            int metadataPrevIndex = (metadataPrev != null || metadata == null) ? metadataDir.Children.IndexOf(metadataPrev) : -1;
+                             if (metadataPrevIndex != -1) {
+                                 if (metadata == null) {
+                                     metadataDir.Children.RemoveAt(metadataPrevIndex);
+@@ -662,23 +798,21 @@ namespace Celeste.Mod {
+             /// <returns>The passed asset path, trimmed if required.</returns>
+             public static string GuessType(string file, out Type type, out string format) {
+                 type = typeof(object);
+-                format = Path.GetExtension(file) ?? "";
+-
+-                if (format.Length < 1)
+-                    return file;
+-
+-                // Slicing "format" creates a new unique instance, which creates a lot duplicated strings of the same file ending if we have a lot of assets loaded. Better to intern it here
+-                format = string.Intern(format[1..]);
+-
+                 ReadOnlySpan<char> fileSpan = file.AsSpan();
+                 int fileSeparator = fileSpan.LastIndexOf('/') + 1;
++                ReadOnlySpan<char> fileNameSpan = fileSpan[fileSeparator..];
++                int dotIndex = fileNameSpan.LastIndexOf('.');
++                if (dotIndex < 0 || dotIndex == fileNameSpan.Length - 1) {
++                    format = "";
++                    return file;
++                }
++
++                format = InternFormat(fileNameSpan[(dotIndex + 1)..]);
+ 
+                 // folder with / at the end
+                 ReadOnlySpan<char> directorySpan = fileSpan[..fileSeparator]; // don't use Path.GetDirectoryName as it replaces '/' with '\' :catplush:
+-                // file
+-                ReadOnlySpan<char> fileNameSpan = fileSpan[fileSeparator..];
+                 // file without extension
+-                ReadOnlySpan<char> fileNameOnlySpan = Path.GetFileNameWithoutExtension(fileNameSpan);
++                ReadOnlySpan<char> fileNameOnlySpan = fileNameSpan[..dotIndex];
+ 
+                 bool warningAlreadySent = false;
+ 
 diff --git a/Celeste.Mod.mm/Mod/Everest/Everest.DebugRC.cs b/Celeste.Mod.mm/Mod/Everest/Everest.DebugRC.cs
 index 30a0cd2155084035bed930d2203d8c41cf847f28..913213f5e5a1de8e3abeb517bfbcfd9e992f4f33 100644
 --- a/Celeste.Mod.mm/Mod/Everest/Everest.DebugRC.cs
@@ -250,7 +564,7 @@ index db5d09065994f2766f0b196e508a30ccbffe03a6..792398964c9f5baa6c1ac442998b5ffd
  
                      VanillaIsFNA = metaReader.AssemblyReferences.Any(handle => metaReader.GetString(metaReader.GetAssemblyReference(handle).Name) == "FNA");
 diff --git a/Celeste.Mod.mm/Mod/Everest/Everest.Loader.cs b/Celeste.Mod.mm/Mod/Everest/Everest.Loader.cs
-index dc23a223717af21a00376fdffc8ed765cae2adce..f7029cbaa260a048411a6a7310cda7e7a5c67584 100644
+index dc23a223717af21a00376fdffc8ed765cae2adce..3fe590d79a46e8cb2ec8c235dff19700877e5b68 100644
 --- a/Celeste.Mod.mm/Mod/Everest/Everest.Loader.cs
 +++ b/Celeste.Mod.mm/Mod/Everest/Everest.Loader.cs
 @@ -6,6 +6,7 @@ using Celeste.Mod.Registry;
@@ -261,14 +575,24 @@ index dc23a223717af21a00376fdffc8ed765cae2adce..f7029cbaa260a048411a6a7310cda7e7
  using MonoMod.Utils;
  using System;
  using System.Collections.Immutable;
-@@ -114,8 +115,19 @@ namespace Celeste.Mod {
+@@ -16,6 +17,8 @@ using System.IO;
+ using System.IO.Compression;
+ using System.Linq;
+ using System.Reflection;
++using System.Reflection.Emit;
++using System.Threading;
+ 
+ namespace Celeste.Mod {
+     public static partial class Everest {
+@@ -114,8 +117,20 @@ namespace Celeste.Mod {
              }
  
              internal static void LoadAuto() {
 -                Directory.CreateDirectory(PathMods = Path.Combine(PathEverest, "Mods"));
 +                Helpers.SwitchLoadingScreen.Step("mods_profile", null, null);
 +                string defaultMods = Path.Combine(PathEverest, "Mods");
-+                string activeProfile = Environment.GetEnvironmentVariable("CELESTE_NX_PROFILE");
++                string activeProfile = Helpers.SwitchLoadingScreen.GetActiveProfile();
++                Environment.SetEnvironmentVariable("CELESTE_NX_PROFILE", string.IsNullOrEmpty(activeProfile) ? null : activeProfile);
 +                bool vanillaProfile = activeProfile == "__vanilla__";
 +                bool customProfile = !vanillaProfile && !string.IsNullOrEmpty(activeProfile) &&
 +                    Directory.Exists(Path.Combine(PathEverest, "Profiles", activeProfile));
@@ -282,7 +606,7 @@ index dc23a223717af21a00376fdffc8ed765cae2adce..f7029cbaa260a048411a6a7310cda7e7
  
                  PathBlacklist = Path.Combine(PathMods, "blacklist.txt");
                  if (File.Exists(PathBlacklist)) {
-@@ -178,34 +190,64 @@ namespace Celeste.Mod {
+@@ -178,34 +193,72 @@ namespace Celeste.Mod {
  
                  enforceOptionalDependencies = true;
  
@@ -342,11 +666,18 @@ index dc23a223717af21a00376fdffc8ed765cae2adce..f7029cbaa260a048411a6a7310cda7e7
 +                DetourManager.DeferUpdates(static method => method.DeclaringType is { } type && type.Assembly == typeof(Celeste).Assembly
 +                    && type.FullName is { } name && !name.StartsWith("Celeste.Mod.")
 +                    && !name.StartsWith("Celeste.UserIO") && !name.StartsWith("Celeste.Settings") && !name.StartsWith("Celeste.Celeste"));
++
++                // Pre-open mod ZIP archives and read everest.yaml/.everestignore in parallel on worker threads
++                // while the main thread loads mods in the exact same alphabetical order.
++                string[] zipPaths = new string[files.Length];
++                for (int i = 0; i < files.Length; i++)
++                    zipPaths[i] = Path.Combine(PathMods, files[i]);
++                StartZipPreload(zipPaths);
 +                try {
 +                    if (File.Exists(builtinNx))
 +                        LoadZip(builtinNx);
-+                    foreach (string file in files) {
-+                        LoadZip(Path.Combine(PathMods, file));
++                    foreach (string zipPath in zipPaths) {
++                        LoadZip(zipPath);
 +                    }
 +                    foreach (string dir in dirs) {
 +                        LoadDir(Path.Combine(PathMods, dir));
@@ -356,6 +687,7 @@ index dc23a223717af21a00376fdffc8ed765cae2adce..f7029cbaa260a048411a6a7310cda7e7
 +                    Logger.Info("loader", "Loading mods with unsatisfied optional dependencies (if any)");
 +                    Everest.CheckDependenciesOfDelayedMods();
 +                } finally {
++                    StopZipPreload();
 +                    Helpers.SwitchLoadingScreen.Step("hooks", "Loading mods", "Installing hooks");
 +                    Stopwatch hookWatch = Stopwatch.StartNew();
 +                    IReadOnlyList<Exception> errors = DetourManager.ApplyDeferredUpdates(Math.Clamp(Environment.ProcessorCount, 1, 3), out int methods);
@@ -371,18 +703,190 @@ index dc23a223717af21a00376fdffc8ed765cae2adce..f7029cbaa260a048411a6a7310cda7e7
  
                  watch.Stop();
                  Logger.Verbose("loader", $"ALL MODS LOADED IN {watch.ElapsedMilliseconds}ms");
-@@ -269,7 +311,9 @@ namespace Celeste.Mod {
+@@ -249,6 +302,88 @@ namespace Celeste.Mod {
+                 Logger.LogDetailed(e.GetException());
+             }
+ 
++            private sealed class PreloadedZip {
++                public readonly string Archive;
++                public readonly ManualResetEventSlim Done = new ManualResetEventSlim();
++                public int Taken;
++                public ZipModContent Content;
++                public string YamlText;
++                public string YamlName;
++                public string DuplicateYamlName;
++                public List<string> IgnoreLines;
++                public Exception Error;
++                public PreloadedZip(string archive) { Archive = archive; }
++            }
++
++            private static System.Collections.Concurrent.ConcurrentDictionary<string, PreloadedZip> _preloadedZips;
++            private static volatile bool _zipPreloadStop;
++
++            private static void StartZipPreload(string[] archives) {
++                if (archives.Length < 2)
++                    return;
++                _zipPreloadStop = false;
++                var jobs = new PreloadedZip[archives.Length];
++                var map = new System.Collections.Concurrent.ConcurrentDictionary<string, PreloadedZip>(StringComparer.Ordinal);
++                for (int i = 0; i < archives.Length; i++) {
++                    jobs[i] = new PreloadedZip(archives[i]);
++                    map[archives[i]] = jobs[i];
++                }
++                _preloadedZips = map;
++                int next = 0;
++                int workers = Math.Min(2, Math.Max(1, Environment.ProcessorCount - 1));
++                for (int w = 0; w < workers; w++) {
++                    new Thread(() => {
++                        while (!_zipPreloadStop) {
++                            int idx = Interlocked.Increment(ref next) - 1;
++                            if (idx >= jobs.Length)
++                                return;
++                            PreloadedZip job = jobs[idx];
++                            if (Interlocked.Exchange(ref job.Taken, 1) != 0)
++                                continue;
++                            try {
++                                ZipModContent cm = new ZipModContent(job.Archive);
++                                ZipArchive zip = cm.zip;
++                                bool foundMeta = false;
++                                lock (zip) {
++                                    foreach (ZipArchiveEntry entry in zip.Entries) {
++                                        if (entry.FullName is "everest.yaml" or "everest.yml") {
++                                            if (foundMeta) {
++                                                job.DuplicateYamlName ??= entry.FullName;
++                                                continue;
++                                            }
++                                            using (Stream stream = entry.Open())
++                                            using (StreamReader reader = new StreamReader(stream))
++                                                job.YamlText = reader.ReadToEnd();
++                                            job.YamlName = entry.FullName;
++                                            foundMeta = true;
++                                            continue;
++                                        }
++                                        if (entry.FullName == ".everestignore") {
++                                            List<string> lines = new List<string>();
++                                            using (Stream stream = entry.Open())
++                                            using (StreamReader reader = new StreamReader(stream))
++                                                while (!reader.EndOfStream)
++                                                    lines.Add(reader.ReadLine());
++                                            job.IgnoreLines = lines;
++                                        }
++                                    }
++                                }
++                                job.Content = cm;
++                            } catch (Exception e) {
++                                job.Error = e;
++                            } finally {
++                                job.Done.Set();
++                            }
++                        }
++                    }) { IsBackground = true, Name = "Everest zip preload" }.Start();
++                }
++            }
++
++            private static void StopZipPreload() {
++                _zipPreloadStop = true;
++                _preloadedZips = null;
++            }
++
+             /// <summary>
+             /// Load a mod from a .zip archive at runtime.
+             /// </summary>
+@@ -269,17 +404,15 @@ namespace Celeste.Mod {
  
                  bool metaParsed = false;
  
 -                using (ZipArchive zip = ZipFile.OpenRead(archive)) {
-+                ZipModContent contentMeta = new ZipModContent(archive);
-+                ZipArchive zip = contentMeta.zip;
-+                lock (zip) {
-                     foreach (ZipArchiveEntry entry in zip.Entries) {
-                         if (entry.FullName is "everest.yaml" or "everest.yml") {
-                             if (metaParsed) {
-@@ -309,7 +353,6 @@ namespace Celeste.Mod {
+-                    foreach (ZipArchiveEntry entry in zip.Entries) {
+-                        if (entry.FullName is "everest.yaml" or "everest.yml") {
+-                            if (metaParsed) {
+-                                Logger.Warn("loader", $"{archive} has both everest.yaml and everest.yml. Ignoring {entry.FullName}.");
+-                                continue;
+-                            }
+-                            using (Stream stream = entry.Open())
+-                            using (StreamReader reader = new StreamReader(stream)) {
++                ZipModContent contentMeta = null;
++                if (_preloadedZips is { } preloaded && preloaded.TryRemove(archive, out PreloadedZip job) && Interlocked.Exchange(ref job.Taken, 1) != 0) {
++                    job.Done.Wait();
++                    if (job.Error == null && job.Content != null) {
++                        contentMeta = job.Content;
++                        if (job.YamlName != null) {
++                            if (!string.IsNullOrEmpty(job.YamlText)) {
+                                 try {
+-                                    if (!reader.EndOfStream) {
++                                    using (StringReader reader = new StringReader(job.YamlText)) {
+                                         multimetas = YamlHelper.Deserializer.Deserialize<EverestModuleMetadata[]>(reader);
+                                         foreach (EverestModuleMetadata multimeta in multimetas) {
+                                             multimeta.PathArchive = archive;
+@@ -287,29 +420,63 @@ namespace Celeste.Mod {
+                                         }
+                                     }
+                                 } catch (Exception e) {
+-                                    Logger.Warn("loader", $"Failed parsing {entry.FullName} in {archive}: {e}");
++                                    Logger.Warn("loader", $"Failed parsing {job.YamlName} in {archive}: {e}");
+                                     FilesWithMetadataLoadFailures.Add(archive);
+                                 }
+                             }
++                            if (job.DuplicateYamlName != null)
++                                Logger.Warn("loader", $"{archive} has both everest.yaml and everest.yml. Ignoring {job.DuplicateYamlName}.");
+                             metaParsed = true;
+-                            continue;
+                         }
+-                        
+-                        if (entry.FullName == ".everestignore") {
+-                            List<string> lines = new List<string>();
+-                            using (Stream stream = entry.Open())
+-                            using (StreamReader reader = new StreamReader(stream)) {
+-                                while (!reader.EndOfStream) {
+-                                    lines.Add(reader.ReadLine());
++                        if (job.IgnoreLines != null)
++                            ignoreList = new IgnoreList(job.IgnoreLines);
++                    }
++                }
++
++                if (contentMeta == null) {
++                    contentMeta = new ZipModContent(archive);
++                    ZipArchive zip = contentMeta.zip;
++                    lock (zip) {
++                        foreach (ZipArchiveEntry entry in zip.Entries) {
++                            if (entry.FullName is "everest.yaml" or "everest.yml") {
++                                if (metaParsed) {
++                                    Logger.Warn("loader", $"{archive} has both everest.yaml and everest.yml. Ignoring {entry.FullName}.");
++                                    continue;
+                                 }
++                                using (Stream stream = entry.Open())
++                                using (StreamReader reader = new StreamReader(stream)) {
++                                    try {
++                                        if (!reader.EndOfStream) {
++                                            multimetas = YamlHelper.Deserializer.Deserialize<EverestModuleMetadata[]>(reader);
++                                            foreach (EverestModuleMetadata multimeta in multimetas) {
++                                                multimeta.PathArchive = archive;
++                                                multimeta.PostParse();
++                                            }
++                                        }
++                                    } catch (Exception e) {
++                                        Logger.Warn("loader", $"Failed parsing {entry.FullName} in {archive}: {e}");
++                                        FilesWithMetadataLoadFailures.Add(archive);
++                                    }
++                                }
++                                metaParsed = true;
++                                continue;
++                            }
++                            
++                            if (entry.FullName == ".everestignore") {
++                                List<string> lines = new List<string>();
++                                using (Stream stream = entry.Open())
++                                using (StreamReader reader = new StreamReader(stream)) {
++                                    while (!reader.EndOfStream) {
++                                        lines.Add(reader.ReadLine());
++                                    }
++                                }
++                                ignoreList = new IgnoreList(lines);
++                                continue;
+                             }
+-                            ignoreList = new IgnoreList(lines);
+-                            continue;
+                         }
                      }
                  }
  
@@ -390,6 +894,229 @@ index dc23a223717af21a00376fdffc8ed765cae2adce..f7029cbaa260a048411a6a7310cda7e7
                  EverestModuleMetadata contentMetaParent = null;
  
                  contentMeta.Ignore = ignoreList;
+@@ -561,14 +728,73 @@ namespace Celeste.Mod {
+                 ProcessAssembly(meta, asm, types);
+             }
+ 
++            private static Func<Level, LevelData, Vector2, EntityData, Entity> CompileEntityGen(MethodInfo gen) {
++                var dm = new DynamicMethod("EntityGen_" + gen.DeclaringType?.Name + "_" + gen.Name,
++                    typeof(Entity), new[] { typeof(Level), typeof(LevelData), typeof(Vector2), typeof(EntityData) }, gen.Module, true);
++                ILGenerator il = dm.GetILGenerator();
++                il.Emit(OpCodes.Ldarg_0);
++                il.Emit(OpCodes.Ldarg_1);
++                il.Emit(OpCodes.Ldarg_2);
++                il.Emit(OpCodes.Ldarg_3);
++                il.Emit(OpCodes.Call, gen);
++                il.Emit(OpCodes.Ret);
++                return (Func<Level, LevelData, Vector2, EntityData, Entity>) dm.CreateDelegate(typeof(Func<Level, LevelData, Vector2, EntityData, Entity>));
++            }
++
++            private static Func<EntityData, Vector2, EntityID, Entity> CompileEntityCtor3(ConstructorInfo ctor) {
++                var dm = new DynamicMethod("EntityCtor3_" + ctor.DeclaringType?.Name,
++                    typeof(Entity), new[] { typeof(EntityData), typeof(Vector2), typeof(EntityID) }, ctor.Module, true);
++                ILGenerator il = dm.GetILGenerator();
++                il.Emit(OpCodes.Ldarg_0);
++                il.Emit(OpCodes.Ldarg_1);
++                il.Emit(OpCodes.Ldarg_2);
++                il.Emit(OpCodes.Newobj, ctor);
++                il.Emit(OpCodes.Ret);
++                return (Func<EntityData, Vector2, EntityID, Entity>) dm.CreateDelegate(typeof(Func<EntityData, Vector2, EntityID, Entity>));
++            }
++
++            private static Func<EntityData, Vector2, Entity> CompileEntityCtor2(ConstructorInfo ctor) {
++                var dm = new DynamicMethod("EntityCtor2_" + ctor.DeclaringType?.Name,
++                    typeof(Entity), new[] { typeof(EntityData), typeof(Vector2) }, ctor.Module, true);
++                ILGenerator il = dm.GetILGenerator();
++                il.Emit(OpCodes.Ldarg_0);
++                il.Emit(OpCodes.Ldarg_1);
++                il.Emit(OpCodes.Newobj, ctor);
++                il.Emit(OpCodes.Ret);
++                return (Func<EntityData, Vector2, Entity>) dm.CreateDelegate(typeof(Func<EntityData, Vector2, Entity>));
++            }
++
++            private static Func<Vector2, Entity> CompileEntityCtor1(ConstructorInfo ctor) {
++                var dm = new DynamicMethod("EntityCtor1_" + ctor.DeclaringType?.Name,
++                    typeof(Entity), new[] { typeof(Vector2) }, ctor.Module, true);
++                ILGenerator il = dm.GetILGenerator();
++                il.Emit(OpCodes.Ldarg_0);
++                il.Emit(OpCodes.Newobj, ctor);
++                il.Emit(OpCodes.Ret);
++                return (Func<Vector2, Entity>) dm.CreateDelegate(typeof(Func<Vector2, Entity>));
++            }
++
++            private static Func<Entity> CompileEntityCtor0(ConstructorInfo ctor) {
++                var dm = new DynamicMethod("EntityCtor0_" + ctor.DeclaringType?.Name,
++                    typeof(Entity), Type.EmptyTypes, ctor.Module, true);
++                ILGenerator il = dm.GetILGenerator();
++                il.Emit(OpCodes.Newobj, ctor);
++                il.Emit(OpCodes.Ret);
++                return (Func<Entity>) dm.CreateDelegate(typeof(Func<Entity>));
++            }
++
+             internal static void ProcessAssembly(EverestModuleMetadata meta, Assembly asm, Type[] types) {
+-                LuaLoader.Precache(asm);
++                LuaLoader.Precache(asm, types);
+ 
+                 bool newStrawberriesRegistered = false;
+ 
+                 foreach (Type type in types) {
++                    if (!type.IsClass)
++                        continue;
++
+                     // Search for all entities marked with the CustomEntityAttribute.
+-                    foreach (CustomEntityAttribute attrib in type.GetCustomAttributes<CustomEntityAttribute>()) {
++                    if (type.IsDefined(typeof(CustomEntityAttribute), false))
++                    foreach (CustomEntityAttribute attrib in type.GetCustomAttributes<CustomEntityAttribute>(false)) {
+                         foreach (string idFull in attrib.IDs) {
+                             string id;
+                             string genName;
+@@ -597,9 +823,12 @@ namespace Celeste.Mod {
+ 
+                             gen = type.GetMethod(genName, new Type[] { typeof(Level), typeof(LevelData), typeof(Vector2), typeof(EntityData) });
+                             if (gen != null && gen.IsStatic && gen.ReturnType.IsCompatible(typeof(Entity))) {
++                                MethodInfo genCap = gen;
++                                Func<Level, LevelData, Vector2, EntityData, Entity> compiled = null;
+                                 loader = (level, levelData, offset, entityData) => {
+                                     var entityId = ((patch_Level)level).CreateEntityId(levelData, entityData);
+-                                    var entity = (patch_Entity) gen.Invoke(null, new object[] { level, levelData, offset, entityData });
++                                    compiled ??= CompileEntityGen(genCap);
++                                    var entity = (patch_Entity) compiled(level, levelData, offset, entityData);
+                                     if (entity != null) {
+                                         entity.SourceData = entityData;
+                                         entity.SourceId = entityId;
+@@ -612,9 +841,12 @@ namespace Celeste.Mod {
+ 
+                             ctor = type.GetConstructor(new Type[] { typeof(EntityData), typeof(Vector2), typeof(EntityID) });
+                             if (ctor != null) {
++                                ConstructorInfo ctorCap = ctor;
++                                Func<EntityData, Vector2, EntityID, Entity> compiled = null;
+                                 loader = (level, levelData, offset, entityData) => {
+                                     var entityId = ((patch_Level)level).CreateEntityId(levelData, entityData);
+-                                    var entity = (patch_Entity) ctor.Invoke(new object[] { entityData, offset, entityId });
++                                    compiled ??= CompileEntityCtor3(ctorCap);
++                                    var entity = (patch_Entity) compiled(entityData, offset, entityId);
+                                     entity.SourceData = entityData;
+                                     entity.SourceId = entityId;
+                                     
+@@ -625,8 +857,11 @@ namespace Celeste.Mod {
+ 
+                             ctor = type.GetConstructor(new Type[] { typeof(EntityData), typeof(Vector2) });
+                             if (ctor != null) {
++                                ConstructorInfo ctorCap = ctor;
++                                Func<EntityData, Vector2, Entity> compiled = null;
+                                 loader = (level, levelData, offset, entityData) => {
+-                                    var entity = (patch_Entity)ctor.Invoke(new object[] { entityData, offset });
++                                    compiled ??= CompileEntityCtor2(ctorCap);
++                                    var entity = (patch_Entity) compiled(entityData, offset);
+                                     entity.SourceData = entityData;
+                                     entity.SourceId = ((patch_Level)level).CreateEntityId(levelData, entityData);
+                                     
+@@ -637,8 +872,11 @@ namespace Celeste.Mod {
+ 
+                             ctor = type.GetConstructor(new Type[] { typeof(Vector2) });
+                             if (ctor != null) {
++                                ConstructorInfo ctorCap = ctor;
++                                Func<Vector2, Entity> compiled = null;
+                                 loader = (level, levelData, offset, entityData) => {
+-                                    var entity = (patch_Entity)ctor.Invoke(new object[] { offset });
++                                    compiled ??= CompileEntityCtor1(ctorCap);
++                                    var entity = (patch_Entity) compiled(offset);
+                                     entity.SourceData = entityData;
+                                     entity.SourceId = ((patch_Level)level).CreateEntityId(levelData, entityData);
+                                     return entity;
+@@ -648,8 +886,11 @@ namespace Celeste.Mod {
+ 
+                             ctor = type.GetConstructor(Type.EmptyTypes);
+                             if (ctor != null) {
++                                ConstructorInfo ctorCap = ctor;
++                                Func<Entity> compiled = null;
+                                 loader = (level, levelData, offset, entityData) => {
+-                                    var entity = (patch_Entity)ctor.Invoke(null);
++                                    compiled ??= CompileEntityCtor0(ctorCap);
++                                    var entity = (patch_Entity) compiled();
+                                     entity.SourceData = entityData;
+                                     entity.SourceId = ((patch_Level)level).CreateEntityId(levelData, entityData);
+                                     return entity;
+@@ -673,7 +914,8 @@ namespace Celeste.Mod {
+                         }
+                     }
+ 
+-                    foreach (AssociatedWithSidAttribute attrib in type.GetCustomAttributes<AssociatedWithSidAttribute>()) {
++                    if (type.IsDefined(typeof(AssociatedWithSidAttribute), false))
++                    foreach (AssociatedWithSidAttribute attrib in type.GetCustomAttributes<AssociatedWithSidAttribute>(false)) {
+                         foreach (string idFull in attrib.IDs) {
+                             string id = idFull.Trim();
+                             EntityRegistry.RegisterSidToTypeConnection(id, type);
+@@ -681,9 +923,11 @@ namespace Celeste.Mod {
+                     }
+ 
+                     // Register with the StrawberryRegistry all entities marked with RegisterStrawberryAttribute.
+-                    foreach (RegisterStrawberryAttribute attrib in type.GetCustomAttributes<RegisterStrawberryAttribute>()) {
++                    if (type.IsDefined(typeof(RegisterStrawberryAttribute), false))
++                    foreach (RegisterStrawberryAttribute attrib in type.GetCustomAttributes<RegisterStrawberryAttribute>(false)) {
+                         List<string> names = new List<string>();
+-                        foreach (CustomEntityAttribute nameAttrib in type.GetCustomAttributes<CustomEntityAttribute>())
++                        if (type.IsDefined(typeof(CustomEntityAttribute), false))
++                        foreach (CustomEntityAttribute nameAttrib in type.GetCustomAttributes<CustomEntityAttribute>(false))
+                             foreach (string idFull in nameAttrib.IDs) {
+                                 string[] split = idFull.Split('=');
+                                 if (split.Length == 0) {
+@@ -704,7 +948,8 @@ namespace Celeste.Mod {
+                     ;
+ 
+                     // Search for all Entities marked with the CustomEventAttribute.
+-                    foreach (CustomEventAttribute attrib in type.GetCustomAttributes<CustomEventAttribute>()) {
++                    if (type.IsDefined(typeof(CustomEventAttribute), false))
++                    foreach (CustomEventAttribute attrib in type.GetCustomAttributes<CustomEventAttribute>(false)) {
+                         foreach (string idFull in attrib.IDs) {
+                             string id;
+                             string genName;
+@@ -759,7 +1004,8 @@ namespace Celeste.Mod {
+                     }
+ 
+                     // Search for all Backdrops marked with the CustomBackdropAttribute.
+-                    foreach (CustomBackdropAttribute attrib in type.GetCustomAttributes<CustomBackdropAttribute>()) {
++                    if (type.IsDefined(typeof(CustomBackdropAttribute), false))
++                    foreach (CustomBackdropAttribute attrib in type.GetCustomAttributes<CustomBackdropAttribute>(false)) {
+                         foreach (string idFull in attrib.IDs) {
+                             string id;
+                             string genName;
+@@ -806,7 +1052,8 @@ namespace Celeste.Mod {
+                     }
+ 
+                     // Search for all Screen Wipes marked with the CustomWipeAttribute.
+-                    foreach (CustomWipeAttribute attrib in type.GetCustomAttributes<CustomWipeAttribute>()) {
++                    if (type.IsDefined(typeof(CustomWipeAttribute), false))
++                    foreach (CustomWipeAttribute attrib in type.GetCustomAttributes<CustomWipeAttribute>(false)) {
+                         foreach (string idFull in attrib.IDs) {
+                             string id;
+                             string genName;
+diff --git a/Celeste.Mod.mm/Mod/Everest/Everest.LuaLoader.cs b/Celeste.Mod.mm/Mod/Everest/Everest.LuaLoader.cs
+index 1e3cc5f407ce8f531b6f28f8c3fb10a551865ddf..7f5df0425d2989583f46c5b56b02a0d222ade855 100644
+--- a/Celeste.Mod.mm/Mod/Everest/Everest.LuaLoader.cs
++++ b/Celeste.Mod.mm/Mod/Everest/Everest.LuaLoader.cs
+@@ -148,8 +148,10 @@ namespace Celeste.Mod {
+                 return false;
+             };
+ 
+-            public static void Precache(Assembly asm) {
+-                if (asm == null || _LoadAssembly == null)
++            public static void Precache(Assembly asm) => Precache(asm, asm?.GetTypesSafe());
++
++            internal static void Precache(Assembly asm, Type[] types) {
++                if (asm == null || types == null || _LoadAssembly == null)
+                     return;
+ 
+                 _Preloaded.Add(asm.GetName().Name);
+@@ -161,7 +163,7 @@ namespace Celeste.Mod {
+                     // no-op.
+                 }
+ 
+-                foreach (Type type in asm.GetTypesSafe()) {
++                foreach (Type type in types) {
+                     PrecacheType(type);
+                 }
+ 
 diff --git a/Celeste.Mod.mm/Mod/Everest/Everest.Relinker.cs b/Celeste.Mod.mm/Mod/Everest/Everest.Relinker.cs
 index 19f688b7cb5899cf4d5dc2655f884131aa39ee76..c8a5f56b0ba7a4fa22167034c20aee491986b3eb 100755
 --- a/Celeste.Mod.mm/Mod/Everest/Everest.Relinker.cs
@@ -532,7 +1259,7 @@ index 50a3a641a6525542125381c754b3f69bdd645006..6279cbd4798cc1ac91c1de159e17fc2e
                  if (version == null) {
                      // Exit immediately.
 diff --git a/Celeste.Mod.mm/Mod/Everest/Everest.cs b/Celeste.Mod.mm/Mod/Everest/Everest.cs
-index e473aa506102f8db7a30329deb62d885201345f2..b3e6125f6d6c2b10cb118b303b2799e9c79807f8 100644
+index e473aa506102f8db7a30329deb62d885201345f2..e23547e5cccf32ac3fe3f287908e5913b87cbc59 100644
 --- a/Celeste.Mod.mm/Mod/Everest/Everest.cs
 +++ b/Celeste.Mod.mm/Mod/Everest/Everest.cs
 @@ -31,7 +31,8 @@ namespace Celeste.Mod {
@@ -555,23 +1282,88 @@ index e473aa506102f8db7a30329deb62d885201345f2..b3e6125f6d6c2b10cb118b303b2799e9
                  return ComputeHash(fs);
          }
  
-@@ -383,6 +385,7 @@ namespace Celeste.Mod {
+@@ -235,6 +237,21 @@ namespace Celeste.Mod {
+         private static readonly ConcurrentDictionary<Assembly, ConcurrentDictionary<object, Action>> _ModDetours = new ConcurrentDictionary<Assembly, ConcurrentDictionary<object, Action>>();
+         private static readonly ConcurrentDictionary<object, Assembly> _DetourOwners = new ConcurrentDictionary<object, Assembly>();
+         internal static List<string> _DetourLog = new List<string>();
++        private readonly struct PendingDetourLog {
++            public readonly string Kind;
++            public readonly Assembly Owner;
++            public readonly MethodBase Method;
++            public readonly long NativeAddr;
++            public PendingDetourLog(string kind, Assembly owner, MethodBase method, long nativeAddr = 0) {
++                Kind = kind; Owner = owner; Method = method; NativeAddr = nativeAddr;
++            }
++        }
++        private static List<PendingDetourLog> _PendingDetourLog = new List<PendingDetourLog>();
++        private static readonly Assembly _EverestAssembly = typeof(Everest).Assembly;
++        private static readonly Assembly _DetourAssembly = typeof(Hook).Assembly;
++        private static readonly Assembly _CoreLibAssembly = typeof(object).Assembly;
++        private static readonly ConcurrentDictionary<Assembly, string> _AssemblyNames = new ConcurrentDictionary<Assembly, string>();
++        private static string GetAssemblySimpleName(Assembly asm) => _AssemblyNames.GetOrAdd(asm, static a => a.GetName().Name ?? "");
+ 
+         public static readonly float SystemMemoryMB;
+ 
+@@ -383,28 +400,26 @@ namespace Celeste.Mod {
              }
  
              DetourManager.DetourApplied += info => {
 +                ComponentMethods.Note(info.Method.Method);
                  HookUtils.EnsureLegalHook(info);
-                 if (GetHookOwner(out bool isMMHook) is not Assembly owner)
+-                if (GetHookOwner(out bool isMMHook) is not Assembly owner)
++                if (GetHookOwner(info.Entry, out bool isMMHook) is not Assembly owner)
                      return;
-@@ -397,6 +400,7 @@ namespace Celeste.Mod {
+ 
+-                if (!isMMHook)
+-                    _DetourLog.Add($"new Detour by {owner.GetName().Name}: {info.Method.Method.GetID()}");
+-                else
+-                    _DetourLog.Add($"new On.+= by {owner.GetName().Name}: {info.Method.Method.GetID()}");
++                lock (_PendingDetourLog)
++                    _PendingDetourLog.Add(new PendingDetourLog(isMMHook ? "new On.+= by " : "new Detour by ", owner, info.Method.Method));
+ 
+                 RegisterModDetour(owner, info, info.Undo);
+             };
              DetourManager.DetourUndone += UnregisterModDetour;
  
              DetourManager.ILHookApplied += info => {
 +                ComponentMethods.Note(info.Method.Method);
                  HookUtils.EnsureLegalHook(info);
-                 if (GetHookOwner(out bool isMMHook) is not Assembly owner)
+-                if (GetHookOwner(out bool isMMHook) is not Assembly owner)
++                if (GetHookOwner(info.ManipulatorMethod, out bool isMMHook) is not Assembly owner)
                      return;
-@@ -469,7 +473,8 @@ namespace Celeste.Mod {
+ 
+-                if (!isMMHook)
+-                    _DetourLog.Add($"new ILHook by {owner.GetName().Name}: {info.Method.Method.GetID()}");
+-                else
+-                    _DetourLog.Add($"new IL.+= by {owner.GetName().Name}: {info.Method.Method.GetID()}");
++                lock (_PendingDetourLog)
++                    _PendingDetourLog.Add(new PendingDetourLog(isMMHook ? "new IL.+= by " : "new ILHook by ", owner, info.Method.Method));
+ 
+                 RegisterModDetour(owner, info, info.Undo);
+             };
+@@ -414,7 +429,8 @@ namespace Celeste.Mod {
+                 if (GetHookOwner(out _) is not Assembly owner)
+                     return;
+ 
+-                _DetourLog.Add($"new NativeDetour by {owner.GetName().Name}: {info.Function.Function:X16}");
++                lock (_PendingDetourLog)
++                    _PendingDetourLog.Add(new PendingDetourLog("new NativeDetour by ", owner, null, (long) info.Function.Function));
+ 
+                 RegisterModDetour(owner, info, info.Undo);
+             };
+@@ -455,8 +471,9 @@ namespace Celeste.Mod {
+ 
+             Loader.LoadAuto();
+ 
+-            // Load stray .bins afterwards.
+-            Content.Crawl(new MapBinsInModsModContent(Path.Combine(PathEverest, "Mods")));
++            // Load stray .bins afterwards (skip in Vanilla profile; use active profile folder otherwise).
++            if (Environment.GetEnvironmentVariable("CELESTE_NX_PROFILE") != "__vanilla__")
++                Content.Crawl(new MapBinsInModsModContent(Loader.PathMods));
+ 
+             // Also let all mods parse the arguments.
+             Queue<string> args = new Queue<string>(Args);
+@@ -469,7 +486,8 @@ namespace Celeste.Mod {
              }
  
              // Start requesting the version list ASAP.
@@ -581,7 +1373,7 @@ index e473aa506102f8db7a30329deb62d885201345f2..b3e6125f6d6c2b10cb118b303b2799e9
  
              // Check if an update failed
              Updater.CheckForUpdateFailure();
-@@ -482,11 +487,14 @@ namespace Celeste.Mod {
+@@ -482,11 +500,14 @@ namespace Celeste.Mod {
              try {
                  foreach (EverestModuleAssemblyContext alc in EverestModuleAssemblyContext._AllContexts)
                      alc.PostBootCleanup();
@@ -597,7 +1389,7 @@ index e473aa506102f8db7a30329deb62d885201345f2..b3e6125f6d6c2b10cb118b303b2799e9
          }
  
          internal static bool _Initialized;
-@@ -528,11 +536,12 @@ namespace Celeste.Mod {
+@@ -528,11 +549,12 @@ namespace Celeste.Mod {
          }
  
          internal static void Dispose(object sender, EventArgs args) {
@@ -613,6 +1405,75 @@ index e473aa506102f8db7a30329deb62d885201345f2..b3e6125f6d6c2b10cb118b303b2799e9
              _ModDetours.Clear();
          }
  
+@@ -899,6 +921,20 @@ namespace Celeste.Mod {
+             yield break;
+         }
+ 
++        internal static Assembly GetHookOwner(MethodBase hookingMethod, out bool isMMHOOK) {
++            isMMHOOK = false;
++            Assembly asm = hookingMethod?.DeclaringType?.Assembly;
++            if (asm != null && !asm.IsDynamic && asm != _EverestAssembly && asm != _DetourAssembly && asm != _CoreLibAssembly) {
++                string name = GetAssemblySimpleName(asm);
++                if (!name.StartsWith("MMHOOK_", StringComparison.Ordinal) &&
++                    !name.StartsWith("MonoMod.", StringComparison.Ordinal) &&
++                    !name.StartsWith("System.", StringComparison.Ordinal)) {
++                    return asm;
++                }
++            }
++            return GetHookOwner(out isMMHOOK, null);
++        }
++
+         internal static Assembly GetHookOwner(out bool isMMHOOK, StackTrace stack = null) {
+             isMMHOOK = false;
+ 
+@@ -915,13 +951,13 @@ namespace Celeste.Mod {
+                 if (asm == null)
+                     continue;
+ 
+-                if (asm == Assembly.GetExecutingAssembly())
++                if (asm == _EverestAssembly)
+                     continue;
+ 
+-                if (asm == typeof(Hook).Assembly)
++                if (asm == _DetourAssembly)
+                     continue;
+ 
+-                if (asm.GetName().Name.StartsWith("MMHOOK_")) {
++                if (GetAssemblySimpleName(asm).StartsWith("MMHOOK_", StringComparison.Ordinal)) {
+                     isMMHOOK = true;
+                     continue;
+                 }
+@@ -934,13 +970,29 @@ namespace Celeste.Mod {
+ 
+         public static void LogDetours(LogLevel level = LogLevel.Debug) {
+             List<string> detours = _DetourLog;
+-            if (detours.Count == 0)
++            List<PendingDetourLog> pending;
++            lock (_PendingDetourLog) {
++                pending = _PendingDetourLog;
++                _PendingDetourLog = new List<PendingDetourLog>();
++            }
++            if (detours.Count == 0 && pending.Count == 0)
+                 return;
+ 
+             _DetourLog = new List<string>();
+ 
++            if (level < Logger.GetLogLevel("detours"))
++                return;
++
+             foreach (string line in detours)
+                 Logger.Log(level, "detours", line);
++            for (int i = 0; i < pending.Count; i++) {
++                PendingDetourLog entry = pending[i];
++                string ownerName = GetAssemblySimpleName(entry.Owner);
++                string line = entry.Method != null
++                    ? $"{entry.Kind}{ownerName}: {entry.Method.GetID()}"
++                    : $"{entry.Kind}{ownerName}: {entry.NativeAddr:X16}";
++                Logger.Log(level, "detours", line);
++            }
+         }
+ 
+         [Obsolete("Use Type.EmptyTypes instead")]
 diff --git a/Celeste.Mod.mm/Mod/Everest/EverestSplashHandler.cs b/Celeste.Mod.mm/Mod/Everest/EverestSplashHandler.cs
 index b1ee0a97da3939632e60ed64c87ab9920c34c333..36d542c3357daf2006f24e8431cd0105a090464d 100644
 --- a/Celeste.Mod.mm/Mod/Everest/EverestSplashHandler.cs
@@ -684,7 +1545,7 @@ index 8219054cf176561e41cc1b5165eaebbad5c6c9ae..aa4ab3ea4bbde296cd3b38f237b404c1
                      string colorText = LogLevel.Error.GetAnsiEscapeCodeForText();
                      outWriter.Write(colorText);
 diff --git a/Celeste.Mod.mm/Mod/Everest/ModAsset.cs b/Celeste.Mod.mm/Mod/Everest/ModAsset.cs
-index 01686c0321b9f6b8987af3f31e0737e0a8c8f35f..56c190b873eabc25c67957ec17700069d0e0891c 100644
+index 01686c0321b9f6b8987af3f31e0737e0a8c8f35f..d01c747551ea10a6783f19e2bab605c8a6eb6492 100644
 --- a/Celeste.Mod.mm/Mod/Everest/ModAsset.cs
 +++ b/Celeste.Mod.mm/Mod/Everest/ModAsset.cs
 @@ -2,6 +2,7 @@
@@ -695,7 +1556,18 @@ index 01686c0321b9f6b8987af3f31e0737e0a8c8f35f..56c190b873eabc25c67957ec17700069
  
  namespace Celeste.Mod {
      public abstract class ModAsset {
-@@ -137,6 +138,23 @@ namespace Celeste.Mod {
+@@ -119,6 +120,10 @@ namespace Celeste.Mod {
+         /// <param name="meta">The requested meta object.</param>
+         /// <returns>True if deserializing the meta asset succeeded, false otherwise.</returns>
+         public bool TryGetMeta<T>(out T meta) {
++            if (PathVirtual != null && PathVirtual.IndexOf('\\') < 0 && !Everest.Content.HasMeta(PathVirtual)) {
++                meta = default;
++                return false;
++            }
+             if (Everest.Content.TryGet(PathVirtual + ".meta", out ModAsset metaAsset) &&
+                 metaAsset.TryDeserialize(out meta)
+                 )
+@@ -137,6 +142,25 @@ namespace Celeste.Mod {
              return meta;
          }
  
@@ -706,6 +1578,8 @@ index 01686c0321b9f6b8987af3f31e0737e0a8c8f35f..56c190b873eabc25c67957ec17700069
 +        /// For code which only reads it, every frame.
 +        /// </summary>
 +        internal T GetSharedMeta<T>() where T : class {
++            if (PathVirtual != null && PathVirtual.IndexOf('\\') < 0 && !Everest.Content.HasMeta(PathVirtual))
++                return null;
 +            if (!Everest.Content.TryGet(PathVirtual + ".meta", out ModAsset metaAsset))
 +                return null;
 +            // Reloaded content comes with another ModAsset.
@@ -719,7 +1593,7 @@ index 01686c0321b9f6b8987af3f31e0737e0a8c8f35f..56c190b873eabc25c67957ec17700069
          /// <summary>
          /// Cache the file and return a cached path.
          /// </summary>
-@@ -174,9 +192,20 @@ namespace Celeste.Mod {
+@@ -174,9 +198,20 @@ namespace Celeste.Mod {
          }
  
          protected virtual void WriteCache(string path) {
@@ -862,10 +1736,10 @@ index 0000000000000000000000000000000000000000..4c65e8f4d653959d1ce9e52f9e760391
 +}
 diff --git a/Celeste.Mod.mm/Mod/Helpers/ComponentMethods.cs b/Celeste.Mod.mm/Mod/Helpers/ComponentMethods.cs
 new file mode 100644
-index 0000000000000000000000000000000000000000..6ac6a9ec236e7ae0745cb7195c0d08764a702aba
+index 0000000000000000000000000000000000000000..9922ecf8f343404ea7869e91bea66dba3cfc6a5a
 --- /dev/null
 +++ b/Celeste.Mod.mm/Mod/Helpers/ComponentMethods.cs
-@@ -0,0 +1,53 @@
+@@ -0,0 +1,86 @@
 +using Monocle;
 +using System;
 +using System.Collections.Concurrent;
@@ -881,10 +1755,43 @@ index 0000000000000000000000000000000000000000..6ac6a9ec236e7ae0745cb7195c0d0876
 +        private static readonly ConcurrentDictionary<Type, (bool Update, bool Render)> known = new();
 +
 +        internal static volatile bool Hooked;
++        /// <summary>Set by CelesteNX when Image.Render has no unknown hooks, so off-screen Image/Sprite components can be skipped.</summary>
++        internal static volatile bool CullImages;
++        /// <summary>True only during Level.BeforeRender / Level.Render when offscreen culling is enabled.</summary>
++        internal static bool CullPass;
++        internal static Microsoft.Xna.Framework.Graphics.SpriteBatch ViewBatch;
++        internal static float ViewMinX, ViewMinY, ViewMaxX, ViewMaxY;
++        internal static long CulledComponents, CheckedComponents;
++
++        internal static void OnViewChanged(Microsoft.Xna.Framework.Graphics.SpriteBatch batch, bool valid, float minX, float minY, float maxX, float maxY) {
++            if (valid) {
++                ViewBatch = batch;
++                ViewMinX = minX; ViewMinY = minY; ViewMaxX = maxX; ViewMaxY = maxY;
++            } else if (ViewBatch == batch) {
++                ViewBatch = null;
++            }
++        }
 +
 +        internal static void Note(MethodBase hooked) {
 +            if (hooked?.DeclaringType == typeof(Component) && hooked.Name is nameof(Component.Update) or nameof(Component.Render))
 +                Hooked = true;
++        }
++
++        internal static byte[] RenderKinds(Component[] rendering) {
++            if (rendering.Length == 0)
++                return Array.Empty<byte>();
++            byte[] kinds = null;
++            for (int i = 0; i < rendering.Length; i++) {
++                Component c = rendering[i];
++                if (c != null) {
++                    Type t = c.GetType();
++                    if (t == typeof(Image) || t == typeof(Sprite)) {
++                        kinds ??= new byte[rendering.Length];
++                        kinds[i] = 1;
++                    }
++                }
++            }
++            return kinds;
 +        }
 +
 +        internal static Component[] Select(List<Component> list, int count, bool update) {
@@ -919,6 +1826,78 @@ index 0000000000000000000000000000000000000000..6ac6a9ec236e7ae0745cb7195c0d0876
 +        }
 +    }
 +}
+diff --git a/Celeste.Mod.mm/Mod/Helpers/CullHelper.cs b/Celeste.Mod.mm/Mod/Helpers/CullHelper.cs
+index ce6bb3616b498d13571509369508b21d4287b322..46476e618a3514556d08c08355780a0d74205a97 100644
+--- a/Celeste.Mod.mm/Mod/Helpers/CullHelper.cs
++++ b/Celeste.Mod.mm/Mod/Helpers/CullHelper.cs
+@@ -1,25 +1,63 @@
+ ﻿using Microsoft.Xna.Framework;
+ using Monocle;
+ using System;
++using System.Runtime.CompilerServices;
+ 
+ namespace Celeste.Mod.Helpers {
+     /// <summary>
+     /// Exposes static functions that allow you to easily check if something is currently visible, to be used for culling.
+     /// </summary>
+     public static class CullHelper {
++        private static Camera lastCam;
++        private static Vector2 lastPos, lastOrigin;
++        private static float lastZoom, lastAngle;
++        private static int lastVpW, lastVpH;
++        private static float cachedLeft, cachedRight, cachedTop, cachedBottom;
++
+         /// <summary>
+         /// Checks whether the rectangle (x, y, w, h) is visible inside of the camera
+         /// </summary>
++        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+         public static bool IsRectangleVisible(float x, float y, float w, float h, float lenience = 4f, Camera camera = null) {
+             camera ??= (Engine.Scene as Level)?.Camera;
+             if (camera is null) {
+                 return true;
+             }
+ 
+-            return x + w >= camera.Left - lenience
+-                && x <= camera.Right + lenience
+-                && y + h >= camera.Top - lenience
+-                && y <= camera.Bottom + 180f + lenience;
++            float left, right, top, bottom;
++            if (ReferenceEquals(camera, lastCam)
++                && camera.Position == lastPos
++                && camera.Zoom == lastZoom
++                && camera.Origin == lastOrigin
++                && camera.Angle == lastAngle
++                && camera.Viewport.Width == lastVpW
++                && camera.Viewport.Height == lastVpH) {
++                left = cachedLeft;
++                right = cachedRight;
++                top = cachedTop;
++                bottom = cachedBottom;
++            } else {
++                left = camera.Left;
++                right = camera.Right;
++                top = camera.Top;
++                bottom = camera.Bottom + 180f;
++                lastCam = camera;
++                lastPos = camera.Position;
++                lastZoom = camera.Zoom;
++                lastOrigin = camera.Origin;
++                lastAngle = camera.Angle;
++                lastVpW = camera.Viewport.Width;
++                lastVpH = camera.Viewport.Height;
++                cachedLeft = left;
++                cachedRight = right;
++                cachedTop = top;
++                cachedBottom = bottom;
++            }
++
++            return x + w >= left - lenience
++                && x <= right + lenience
++                && y + h >= top - lenience
++                && y <= bottom + lenience;
+         }
+ 
+         /// <summary>
 diff --git a/Celeste.Mod.mm/Mod/Helpers/EntityKinds.cs b/Celeste.Mod.mm/Mod/Helpers/EntityKinds.cs
 new file mode 100644
 index 0000000000000000000000000000000000000000..f29803c117521bc92892a49f99b198cd17b994fd
@@ -1105,6 +2084,24 @@ index c858d19fa7377da9f9beaf99a7e2a3b994395db3..928427d5246a6cf4d97839944ee8fe46
          }
  
          public override Type[] GetExportedTypes() {
+diff --git a/Celeste.Mod.mm/Mod/Helpers/HookUtils.cs b/Celeste.Mod.mm/Mod/Helpers/HookUtils.cs
+index 926b71021f8e1af79036961fc052458051bb96e7..e386c54d2a8bf9007a8621af6693662b33690dfa 100644
+--- a/Celeste.Mod.mm/Mod/Helpers/HookUtils.cs
++++ b/Celeste.Mod.mm/Mod/Helpers/HookUtils.cs
+@@ -46,8 +46,11 @@ public static class HookUtils {
+             
+         // We consider a hook to be "late" if the EverestModule `Initialize` call has occured already for all the loaded mods.
+         // But leave the message for early hooks on verbose level too
+-        if (!InliningDisabledMethods.Contains(target))
+-            Logger.Log(Everest._Initialized ? LogLevel.Warn : LogLevel.Verbose, "Everest", $"{GetFullMethodName(hookingMethod)} is hooking method {GetFullMethodName(target)} which does not have inlining disabled!");
++        if (!InliningDisabledMethods.Contains(target)) {
++            LogLevel level = Everest._Initialized ? LogLevel.Warn : LogLevel.Verbose;
++            if (level >= Logger.GetLogLevel("Everest"))
++                Logger.Log(level, "Everest", $"{GetFullMethodName(hookingMethod)} is hooking method {GetFullMethodName(target)} which does not have inlining disabled!");
++        }
+         return;
+ 
+         string GetFullMethodName(MethodBase m) {
 diff --git a/Celeste.Mod.mm/Mod/Helpers/LegacyMonoMod/Detour.cs b/Celeste.Mod.mm/Mod/Helpers/LegacyMonoMod/Detour.cs
 index b82f6efc824f6c430a59e7f1bf67f007cb72392b..7dada02f8d719e4e63d4309a48bd015cc5d57f5c 100644
 --- a/Celeste.Mod.mm/Mod/Helpers/LegacyMonoMod/Detour.cs
@@ -1135,6 +2132,36 @@ index b82f6efc824f6c430a59e7f1bf67f007cb72392b..7dada02f8d719e4e63d4309a48bd015c
                  GC.SuppressFinalize(_ChainedTrampolineDetour);
              } else
                  actualHook = null;
+diff --git a/Celeste.Mod.mm/Mod/Helpers/LegacyMonoMod/Hook.cs b/Celeste.Mod.mm/Mod/Helpers/LegacyMonoMod/Hook.cs
+index 5ab6d3d7b1e712fba2b93219cc3c0bded0454d71..19f133ca56ad1d86de6ca594449249ccb6f652d4 100644
+--- a/Celeste.Mod.mm/Mod/Helpers/LegacyMonoMod/Hook.cs
++++ b/Celeste.Mod.mm/Mod/Helpers/LegacyMonoMod/Hook.cs
+@@ -5,6 +5,7 @@ using MonoMod.Utils;
+ using MonoMod;
+ using Mono.Cecil.Cil;
+ using System.Collections.Generic;
++using System.Runtime.CompilerServices;
+ 
+ namespace Celeste.Mod.Helpers.LegacyMonoMod {
+     // Note that we could use the new Hook class directly, but we don't actually have to
+@@ -24,6 +25,7 @@ namespace Celeste.Mod.Helpers.LegacyMonoMod {
+         public static Func<LegacyHook, MethodBase, MethodBase, object, bool> OnDetour;
+         public static Func<LegacyHook, bool> OnUndo;
+         public static Func<LegacyHook, MethodBase, MethodBase> OnGenerateTrampoline;
++        public static readonly ConditionalWeakTable<MethodBase, string> HookAssemblies = new();
+ 
+         public bool IsValid => _Detour.IsValid;
+         public bool IsApplied => _Detour.IsApplied;
+@@ -152,6 +154,9 @@ namespace Celeste.Mod.Helpers.LegacyMonoMod {
+                 }
+             }
+ 
++            if (TargetReal != null && to?.Module?.Assembly?.GetName().Name is { Length: > 0 } asmName)
++                HookAssemblies.AddOrUpdate(TargetReal, asmName);
++
+             _Detour = new LegacyDetour(Method, TargetReal, new LegacyDetourConfig() {
+                 ManualApply = true,
+                 Priority = config.Priority,
 diff --git a/Celeste.Mod.mm/Mod/Helpers/LogWriter.cs b/Celeste.Mod.mm/Mod/Helpers/LogWriter.cs
 index 372f37320b70e365f6fbcb947ade1b7edd39cd54..e6c56b9b5d1bac54fa2fd99560fab28ac93ae95c 100644
 --- a/Celeste.Mod.mm/Mod/Helpers/LogWriter.cs
@@ -1234,7 +2261,7 @@ index 372f37320b70e365f6fbcb947ade1b7edd39cd54..e6c56b9b5d1bac54fa2fd99560fab28a
  
          public override void Flush() {
 diff --git a/Celeste.Mod.mm/Mod/Helpers/MapDataFixup.cs b/Celeste.Mod.mm/Mod/Helpers/MapDataFixup.cs
-index 0f45c371d71ed823b2ed7510d1911902817bfc69..5c2ae880c67136c82b64b390d193cc8a2743a2ea 100644
+index 0f45c371d71ed823b2ed7510d1911902817bfc69..a3568239b59a5e6423099d2f2603317c3fdbdc9b 100644
 --- a/Celeste.Mod.mm/Mod/Helpers/MapDataFixup.cs
 +++ b/Celeste.Mod.mm/Mod/Helpers/MapDataFixup.cs
 @@ -1,4 +1,5 @@
@@ -1244,27 +2271,124 @@ index 0f45c371d71ed823b2ed7510d1911902817bfc69..5c2ae880c67136c82b64b390d193cc8a
  using System.Linq;
  
  namespace Celeste.Mod {
-@@ -57,9 +58,62 @@ namespace Celeste.Mod {
+@@ -57,9 +58,185 @@ namespace Celeste.Mod {
          }
  
          public void Run(string stepName, BinaryPacker.Element el) {
 +            // Most elements of a map interest no processor: ask once instead of asking each of them.
-+            if (stepName != null && Processors.Count > 1) {
++            if (stepName != null && Processors.Count > 0) {
 +                if (!IndexIsCurrent())
 +                    MakeIndex();
-+                if (!anyRuns && !steps.Contains(stepName))
-+                    return;
++                if (extraRun.Count == 0) {
++                    bool berry = coreProcessor != null && el != null && StrawberryRegistry.IsRegisteredBerry(el.Name);
++                    if (!dispatch.TryGetValue(stepName, out List<EverestMapDataProcessor> targets)) {
++                        if (!berry)
++                            return;
++                        coreProcessor.Run(stepName, el);
++                        return;
++                    }
++                    if (!berry) {
++                        for (int i = 0; i < targets.Count; i++)
++                            targets[i].Run(stepName, el);
++                        return;
++                    }
++                }
 +            }
 +
              foreach (EverestMapDataProcessor p in Processors)
                  p.Run(stepName, el);
          }
  
-+        // The names of all the steps of all the processors.
-+        private readonly HashSet<string> steps = new HashSet<string>();
++        // Fast path for CoreMapDataProcessor's per-entity loop: checks IndexIsCurrent once per room
++        // (and again only after a processor actually executes) and avoids allocating "entity:" + name
++        // for the ~98% of map entities that no processor handles.
++        internal void RunEntities(List<BinaryPacker.Element> entities) {
++            if (entities == null || entities.Count == 0)
++                return;
++            if (Processors.Count == 0)
++                return;
++            if (!IndexIsCurrent())
++                MakeIndex();
++
++            if (extraRun.Count == 0) {
++                for (int i = 0; i < entities.Count; i++) {
++                    BinaryPacker.Element entity = entities[i];
++                    string name = entity.Name;
++                    bool berry = coreProcessor != null && name != null && StrawberryRegistry.IsRegisteredBerry(name);
++                    (string StepName, List<EverestMapDataProcessor> Targets) entry = default;
++                    bool found = name != null && entityDispatch.TryGetValue(name, out entry);
++                    if (!found && !berry)
++                        continue;
++
++                    if (found && !berry) {
++                        List<EverestMapDataProcessor> targets = entry.Targets;
++                        for (int t = 0; t < targets.Count; t++)
++                            targets[t].Run(entry.StepName, entity);
++                    } else if (!found) {
++                        coreProcessor.Run("entity:" + name, entity);
++                    } else {
++                        Run(entry.StepName, entity);
++                    }
++                    if (!IndexIsCurrent()) {
++                        MakeIndex();
++                        if (extraRun.Count > 0) {
++                            for (int r = i + 1; r < entities.Count; r++)
++                                RunEntity(entities[r]);
++                            return;
++                        }
++                    }
++                }
++                return;
++            }
++
++            for (int i = 0; i < entities.Count; i++)
++                RunEntity(entities[i]);
++        }
++
++        internal void RunEntity(BinaryPacker.Element entity) {
++            if (Processors.Count > 0) {
++                if (!IndexIsCurrent())
++                    MakeIndex();
++                string name = entity.Name;
++                if (extraRun.Count == 0) {
++                    bool berry = coreProcessor != null && name != null && StrawberryRegistry.IsRegisteredBerry(name);
++                    if (name == null || !entityDispatch.TryGetValue(name, out (string StepName, List<EverestMapDataProcessor> Targets) entry)) {
++                        if (!berry)
++                            return;
++                        coreProcessor.Run("entity:" + name, entity);
++                        return;
++                    }
++                    if (!berry) {
++                        List<EverestMapDataProcessor> targets = entry.Targets;
++                        for (int i = 0; i < targets.Count; i++)
++                            targets[i].Run(entry.StepName, entity);
++                        return;
++                    }
++                    Run(entry.StepName, entity);
++                    return;
++                } else {
++                    // Only extraRun processors (and any matched standard processors) need to be invoked.
++                    bool berry = coreProcessor != null && name != null && StrawberryRegistry.IsRegisteredBerry(name);
++                    (string StepName, List<EverestMapDataProcessor> Targets) entry = default;
++                    bool found = name != null && entityDispatch.TryGetValue(name, out entry);
++                    if (!found && !berry) {
++                        string step = "entity:" + name;
++                        for (int i = 0; i < extraRun.Count; i++)
++                            extraRun[i].Run(step, entity);
++                        return;
++                    }
++                }
++            }
++
++            Run("entity:" + entity.Name, entity);
++        }
++
++        // Direct step dispatch per processor (in original Processors order).
++        private readonly Dictionary<string, List<EverestMapDataProcessor>> dispatch = new Dictionary<string, List<EverestMapDataProcessor>>();
++        private readonly Dictionary<string, (string StepName, List<EverestMapDataProcessor> Targets)> entityDispatch = new Dictionary<string, (string, List<EverestMapDataProcessor>)>(StringComparer.Ordinal);
++        private readonly List<EverestMapDataProcessor> extraRun = new List<EverestMapDataProcessor>();
 +        private (EverestMapDataProcessor processor, Dictionary<string, Action<BinaryPacker.Element>> steps, int count)[] indexed;
-+        // A processor with its own Run can handle any name.
-+        private bool anyRuns;
++        private Core.CoreMapDataProcessor coreProcessor;
 +
 +        private bool IndexIsCurrent() {
 +            if (indexed == null || indexed.Length != Processors.Count)
@@ -1277,20 +2401,46 @@ index 0f45c371d71ed823b2ed7510d1911902817bfc69..5c2ae880c67136c82b64b390d193cc8a
 +            return true;
 +        }
 +
++        private static bool IsStandardComparer(IEqualityComparer<string> comparer) =>
++            comparer == EqualityComparer<string>.Default || comparer == StringComparer.Ordinal;
++
 +        private void MakeIndex() {
 +            indexed = new (EverestMapDataProcessor, Dictionary<string, Action<BinaryPacker.Element>>, int)[Processors.Count];
-+            steps.Clear();
-+            anyRuns = false;
++            dispatch.Clear();
++            entityDispatch.Clear();
++            extraRun.Clear();
++            coreProcessor = null;
 +            for (int i = 0; i < indexed.Length; i++) {
 +                EverestMapDataProcessor p = Processors[i];
 +                indexed[i] = (p, p.Steps, p.Steps?.Count ?? 0);
-+                anyRuns |= HasOwnRun(p.GetType());
++                Type type = p.GetType();
++                bool isExtra = false;
++                if (type == typeof(Core.CoreMapDataProcessor)) {
++                    if (coreProcessor == null)
++                        coreProcessor = (Core.CoreMapDataProcessor) p;
++                    else
++                        isExtra = true;
++                } else {
++                    isExtra = HasOwnRun(type);
++                }
++                if (!isExtra && p.Steps != null && !IsStandardComparer(p.Steps.Comparer))
++                    isExtra = true;
++
++                if (isExtra) {
++                    extraRun.Add(p);
++                    continue;
++                }
 +                if (p.Steps == null)
 +                    continue;
-+                // A dictionary with its own way to compare names has to be asked itself.
-+                anyRuns |= p.Steps.Comparer != EqualityComparer<string>.Default;
-+                foreach (string name in p.Steps.Keys)
-+                    steps.Add(name);
++                foreach (string name in p.Steps.Keys) {
++                    if (!dispatch.TryGetValue(name, out List<EverestMapDataProcessor> list))
++                        dispatch[name] = list = new List<EverestMapDataProcessor>(2);
++                    list.Add(p);
++                }
++            }
++            foreach (KeyValuePair<string, List<EverestMapDataProcessor>> kvp in dispatch) {
++                if (kvp.Key.StartsWith("entity:", StringComparison.Ordinal))
++                    entityDispatch[kvp.Key.Substring(7)] = (kvp.Key, kvp.Value);
 +            }
 +        }
 +
@@ -1852,10 +3002,10 @@ index 0000000000000000000000000000000000000000..8249fcc967c921f4a38689651b2a6e7c
 +}
 diff --git a/Celeste.Mod.mm/Mod/Helpers/SwitchLoadingScreen.cs b/Celeste.Mod.mm/Mod/Helpers/SwitchLoadingScreen.cs
 new file mode 100644
-index 0000000000000000000000000000000000000000..c35e60957466b9f18058ee81cb97b521b07ddc4b
+index 0000000000000000000000000000000000000000..2415c38a6b8cfa38edcc26e730935947a1e3102d
 --- /dev/null
 +++ b/Celeste.Mod.mm/Mod/Helpers/SwitchLoadingScreen.cs
-@@ -0,0 +1,142 @@
+@@ -0,0 +1,156 @@
 +using Microsoft.Xna.Framework;
 +using Microsoft.Xna.Framework.Graphics;
 +using Monocle;
@@ -1876,6 +3026,8 @@ index 0000000000000000000000000000000000000000..c35e60957466b9f18058ee81cb97b521
 +        private static extern void CelesteLoadingDone();
 +        [DllImport("__Internal", CallingConvention = CallingConvention.Cdecl)]
 +        private static extern unsafe int CelesteLoadingDraw(byte* pixels, int whole);
++        [DllImport("__Internal", CallingConvention = CallingConvention.Cdecl)]
++        private static extern IntPtr CelesteActiveProfile();
 +
 +        private const int Width = 1280, Height = 720;
 +        private static bool missing = !RuntimeInformation.IsOSPlatform(OSPlatform.Create("LIBNX"));
@@ -1888,6 +3040,18 @@ index 0000000000000000000000000000000000000000..c35e60957466b9f18058ee81cb97b521
 +
 +        /// <summary>Whether the game is showing this screen now.</summary>
 +        public static bool Active => picture != null;
++
++        /// <summary>Reads the active mod profile directly from the host after a live [L] switch.</summary>
++        public static string GetActiveProfile() {
++            if (missing)
++                return Environment.GetEnvironmentVariable("CELESTE_NX_PROFILE");
++            try {
++                IntPtr ptr = CelesteActiveProfile();
++                return ptr != IntPtr.Zero ? Marshal.PtrToStringUTF8(ptr) : null;
++            } catch (Exception e) when (e is DllNotFoundException or EntryPointNotFoundException) {
++                return Environment.GetEnvironmentVariable("CELESTE_NX_PROFILE");
++            }
++        }
 +
 +        public static void Step(string key, string stage = null, string detail = null) {
 +            if (missing)
@@ -3359,10 +4523,10 @@ index 0000000000000000000000000000000000000000..18f76363987a320db5aa3a6996dd1730
 +}
 diff --git a/Celeste.Mod.mm/Mod/Helpers/SwitchValues.cs b/Celeste.Mod.mm/Mod/Helpers/SwitchValues.cs
 new file mode 100644
-index 0000000000000000000000000000000000000000..39da56cc4748490bacb436ebbb5779208ed00c0f
+index 0000000000000000000000000000000000000000..02a4c71b8fa456bc854b1bd57768d989edee543a
 --- /dev/null
 +++ b/Celeste.Mod.mm/Mod/Helpers/SwitchValues.cs
-@@ -0,0 +1,80 @@
+@@ -0,0 +1,117 @@
 +using System;
 +using System.Collections.Generic;
 +using System.Reflection;
@@ -3375,9 +4539,18 @@ index 0000000000000000000000000000000000000000..39da56cc4748490bacb436ebbb577920
 +    /// </summary>
 +    internal static class SwitchValues {
 +        private sealed class Known {
-+            internal Dictionary<string, object> Table;
-+            internal Known Next;
++            internal readonly int Hash;
++            internal readonly Dictionary<string, object> Table;
++            internal readonly KeyValuePair<string, object>[] Items;
++            internal readonly Known Next;
++            internal Known(int hash, Dictionary<string, object> table, KeyValuePair<string, object>[] items, Known next) {
++                Hash = hash; Table = table; Items = items; Next = next;
++            }
 +        }
++
++        private const int TlsSize = 1024;
++        [ThreadStatic]
++        private static Known[] tlsCache;
 +
 +        private static readonly Func<Dictionary<string, object>, Dictionary<string, object>> ShareEntries = Find();
 +        private static readonly Dictionary<int, Known>[] Parts = new Dictionary<int, Known>[64];
@@ -3399,35 +4572,63 @@ index 0000000000000000000000000000000000000000..39da56cc4748490bacb436ebbb577920
 +            }
 +        }
 +
++        private static int HashValue(object value) => value switch {
++            int iv => iv,
++            bool bv => bv ? 1 : 0,
++            float fv => BitConverter.SingleToInt32Bits(fv),
++            string sv => sv.GetHashCode(),
++            null => 0,
++            _ => value.GetHashCode()
++        };
++
 +        /// <summary>A dictionary with these keys and values, in this order.</summary>
 +        internal static Dictionary<string, object> Share(ReadOnlySpan<KeyValuePair<string, object>> content) {
 +            int hash = content.Length;
-+            foreach ((string key, object value) in content)
-+                hash = (hash * 31 + key.GetHashCode()) * 31 + (value?.GetHashCode() ?? 0);
++            for (int i = 0; i < content.Length; i++)
++                hash = (hash * 31 + content[i].Key.GetHashCode()) * 31 + HashValue(content[i].Value);
 +
++            Known[] cache = tlsCache ??= new Known[TlsSize];
++            int slot = hash & (TlsSize - 1);
++            Known cached = cache[slot];
++            if (cached != null && cached.Hash == hash && Same(cached.Items, content))
++                return ShareEntries(cached.Table);
++
++            Known found = null;
 +            Dictionary<int, Known> part = Parts[(uint) hash % (uint) Parts.Length];
 +            lock (part) {
 +                part.TryGetValue(hash, out Known first);
-+                for (Known known = first; known != null; known = known.Next)
-+                    if (Same(known.Table, content))
-+                        return ShareEntries(known.Table);
++                for (Known known = first; known != null; known = known.Next) {
++                    if (Same(known.Items, content)) {
++                        found = known;
++                        break;
++                    }
++                }
 +
-+                Dictionary<string, object> table = new Dictionary<string, object>(content.Length);
-+                foreach ((string key, object value) in content)
-+                    table.Add(string.Intern(key), value);
-+                part[hash] = new Known { Table = table, Next = first };
-+                return ShareEntries(table);
++                if (found == null) {
++                    Dictionary<string, object> table = new Dictionary<string, object>(content.Length);
++                    KeyValuePair<string, object>[] items = new KeyValuePair<string, object>[content.Length];
++                    for (int i = 0; i < content.Length; i++) {
++                        string key = string.Intern(content[i].Key);
++                        object value = content[i].Value;
++                        table.Add(key, value);
++                        items[i] = new KeyValuePair<string, object>(key, value);
++                    }
++                    found = new Known(hash, table, items, first);
++                    part[hash] = found;
++                }
 +            }
++
++            cache[slot] = found;
++            return ShareEntries(found.Table);
 +        }
 +
-+        private static bool Same(Dictionary<string, object> table, ReadOnlySpan<KeyValuePair<string, object>> content) {
-+            if (table.Count != content.Length)
++        private static bool Same(KeyValuePair<string, object>[] items, ReadOnlySpan<KeyValuePair<string, object>> content) {
++            if (items.Length != content.Length)
 +                return false;
-+            int i = 0;
-+            foreach ((string key, object value) in table) {
-+                if (key != content[i].Key || !Same(value, content[i].Value))
++            for (int i = 0; i < items.Length; i++) {
++                string key = items[i].Key;
++                if ((!ReferenceEquals(key, content[i].Key) && key != content[i].Key) || !Same(items[i].Value, content[i].Value))
 +                    return false;
-+                i++;
 +            }
 +            return true;
 +        }
@@ -3533,11 +4734,12 @@ index 16e8a3d80695710daebf4f13fabcbb47d7ad068b..d42372a54a67e6ffa08af873b05135da
                  long target = offset;
 diff --git a/Celeste.Mod.mm/Mod/Helpers/TypeLookup.cs b/Celeste.Mod.mm/Mod/Helpers/TypeLookup.cs
 new file mode 100644
-index 0000000000000000000000000000000000000000..2e010409ec417bf24437e949f6959eba577a44f3
+index 0000000000000000000000000000000000000000..8a7e7a18bb6d69a409988ed2fb9aec0b22dd8cb4
 --- /dev/null
 +++ b/Celeste.Mod.mm/Mod/Helpers/TypeLookup.cs
-@@ -0,0 +1,99 @@
+@@ -0,0 +1,113 @@
 +using System;
++using System.Collections.Concurrent;
 +using System.Collections.Generic;
 +using System.Reflection;
 +using System.Runtime.CompilerServices;
@@ -3547,12 +4749,25 @@ index 0000000000000000000000000000000000000000..2e010409ec417bf24437e949f6959eba
 +namespace Celeste.Mod.Helpers {
 +    internal static class TypeIndex {
 +        private static int last = -1;
++        private static readonly ConcurrentDictionary<Type, int> ids = new();
++        private static readonly ConcurrentDictionary<Type, ulong> hierarchyMasks = new();
++
 +        internal static int Next() => Interlocked.Increment(ref last);
++        internal static int For(Type type) => ids.GetOrAdd(type, static _ => Interlocked.Increment(ref last));
++
++        /// <summary>64-bit bloom mask covering this type and all its base classes up to object.</summary>
++        internal static ulong HierarchyMask(Type type) => hierarchyMasks.GetOrAdd(type, static t => {
++            ulong mask = 0;
++            for (Type cur = t; cur != null && cur != typeof(object); cur = cur.BaseType)
++                mask |= 1UL << (For(cur) & 63);
++            return mask;
++        });
 +    }
 +
 +    /// <summary>A small number for each type used as a generic argument, to find what belongs to it in an array.</summary>
 +    internal static class TypeIndex<T> {
-+        internal static readonly int Value = TypeIndex.Next();
++        internal static readonly int Value = TypeIndex.For(typeof(T));
++        internal static readonly ulong Bit = 1UL << (Value & 63);
 +    }
 +
 +    /// <summary>
@@ -3868,6 +5083,23 @@ index 2a508cfac871d92ebad46c23dfa43c64c7d2745b..71c4d6148317ce3318a102e38c98e477
                  return IntPtr.Zero;
  
              // Determine the OS-specific name of the assembly
+diff --git a/Celeste.Mod.mm/Mod/Registry/StrawberryRegistry.cs b/Celeste.Mod.mm/Mod/Registry/StrawberryRegistry.cs
+index 50f42fc60461a9391a75e783a20d3ba1a4456168..c2f069fec6e2dcf970a6444cac25ef4fa409e051 100644
+--- a/Celeste.Mod.mm/Mod/Registry/StrawberryRegistry.cs
++++ b/Celeste.Mod.mm/Mod/Registry/StrawberryRegistry.cs
+@@ -91,10 +91,10 @@ namespace Celeste.Mod {
+         }
+ 
+         public static bool TrackableContains(BinaryPacker.Element target) {
+-            if (target.AttrBool("moon", false))
++            if (!TrackableContains(target.Name))
+                 return false;
+ 
+-            return TrackableContains(target.Name);
++            return !target.AttrBool("moon", false);
+         }
+ 
+         /// <summary>
 diff --git a/Celeste.Mod.mm/Mod/UI/OuiDependencyDownloader.cs b/Celeste.Mod.mm/Mod/UI/OuiDependencyDownloader.cs
 index 9061411dd9aa8f8acbdd2dd13a13437aa2530fd3..0a5be3ef583a4efcbaefe850a95ac3772712b3d9 100755
 --- a/Celeste.Mod.mm/Mod/UI/OuiDependencyDownloader.cs
@@ -4049,10 +5281,55 @@ index 0000000000000000000000000000000000000000..285b0094a8a06cc427cbf2d2353935aa
 +    }
 +}
 diff --git a/Celeste.Mod.mm/Patches/AreaData.cs b/Celeste.Mod.mm/Patches/AreaData.cs
-index b5c948e4920ab41d9e40ac60620283f28340a3a2..37cca4c516aa4661c03cfb8c946419e179547a99 100644
+index b5c948e4920ab41d9e40ac60620283f28340a3a2..2e20b98058dc047a96ba86b185fb92690d35e3ee 100644
 --- a/Celeste.Mod.mm/Patches/AreaData.cs
 +++ b/Celeste.Mod.mm/Patches/AreaData.cs
-@@ -173,7 +173,7 @@ namespace Celeste {
+@@ -25,7 +25,7 @@ namespace Celeste {
+ # pragma warning restore CS0108
+ 
+         private static Regex ParseNameRegex = new Regex(@"^(?:(?<order>\d+)(?<side>[ABCHX]?)\-)?(?<name>.+?)(?:\-(?<sideAlt>[ABCHX]?))?$", RegexOptions.Compiled);
+-        private static Dictionary<string, Match> ParseNameCache = new Dictionary<string, Match>();
++        private static Dictionary<string, (int? Order, AreaMode Side, string Name)> ParseNameCache = new Dictionary<string, (int?, AreaMode, string)>();
+         private static Dictionary<string, AreaMode> ParseNameModes = new Dictionary<string, AreaMode>() {
+             { "A", AreaMode.Normal },
+             { "B", AreaMode.BSide },
+@@ -34,15 +34,22 @@ namespace Celeste {
+             { "X", AreaMode.CSide },
+         };
+         private static void ParseName(string sid, out int? order, out AreaMode side, out string name) {
+-            int indexOfSlash = sid.Replace('\\', '/').LastIndexOf('/');
++            if (sid.IndexOf('\\') >= 0)
++                sid = sid.Replace('\\', '/');
++            int indexOfSlash = sid.LastIndexOf('/');
+             if (indexOfSlash != -1)
+                 sid = sid.Substring(indexOfSlash + 1);
+-            if (sid.EndsWith(".bin"))
++            if (sid.EndsWith(".bin", StringComparison.Ordinal))
+                 sid = sid.Substring(0, sid.Length - 4);
+ 
+-            Match match;
+-            if (!ParseNameCache.TryGetValue(sid, out match))
+-                ParseNameCache[sid] = match = ParseNameRegex.Match(sid);
++            if (ParseNameCache.TryGetValue(sid, out (int? Order, AreaMode Side, string Name) parsed)) {
++                order = parsed.Order;
++                side = parsed.Side;
++                name = parsed.Name;
++                return;
++            }
++
++            Match match = ParseNameRegex.Match(sid);
+ 
+             string rawOrder = match.Groups["order"].Value;
+             string rawSide = match.Groups["side"].Value;
+@@ -67,6 +74,7 @@ namespace Celeste {
+                 side = AreaMode.Normal;
+ 
+             name = rawName;
++            ParseNameCache[sid] = (order, side, name);
+         }
+ 
+         /// <summary>
+@@ -173,7 +181,7 @@ namespace Celeste {
                  return null;
  
              lock (AssetReloadHelper.AreaReloadLock) {
@@ -4061,7 +5338,7 @@ index b5c948e4920ab41d9e40ac60620283f28340a3a2..37cca4c516aa4661c03cfb8c946419e1
              }
          }
  
-@@ -185,7 +185,7 @@ namespace Celeste {
+@@ -185,7 +193,7 @@ namespace Celeste {
  
          public static patch_AreaData Get(string sid) {
              lock (AssetReloadHelper.AreaReloadLock) {
@@ -4070,7 +5347,121 @@ index b5c948e4920ab41d9e40ac60620283f28340a3a2..37cca4c516aa4661c03cfb8c946419e1
              }
          }
  
-@@ -367,6 +367,12 @@ namespace Celeste {
+@@ -319,14 +327,16 @@ namespace Celeste {
+             // Merge modAreas into Areas.
+             Areas.AddRange(modAreas);
+ 
+-            // Find duplicates and remove any earlier copies.
++            // Find duplicates and remove any earlier copies (O(N)).
++            Dictionary<string, int> sidToIndex = new Dictionary<string, int>(Areas.Count, StringComparer.Ordinal);
+             for (int i = 0; i < Areas.Count; i++) {
+                 patch_AreaData area = Areas[i];
+-                int otherIndex = Areas.FindIndex(other => other.SID == area.SID);
+-                if (otherIndex < i) {
++                if (area.SID != null && sidToIndex.TryGetValue(area.SID, out int otherIndex)) {
+                     Areas[otherIndex] = area;
+                     Areas.RemoveAt(i);
+                     i--;
++                } else if (area.SID != null) {
++                    sidToIndex[area.SID] = i;
+                 }
+             }
+ 
+@@ -335,38 +345,86 @@ namespace Celeste {
+ 
+             // Remove AreaDatas which are now a mode of another AreaData.
+             // This can happen late as the map data (.bin) can contain additional metadata.
++            Dictionary<string, patch_AreaData> modePathOwner = new Dictionary<string, patch_AreaData>(Areas.Count * 2, StringComparer.Ordinal);
++            for (int i = 0; i < Areas.Count; i++) {
++                patch_ModeProperties[] modes = Areas[i].Mode;
++                for (int m = 0; m < modes.Length; m++) {
++                    string mp = modes[m]?.Path;
++                    if (mp != null && !modePathOwner.ContainsKey(mp))
++                        modePathOwner[mp] = Areas[i];
++                }
++            }
++            var parsedByKey = new Dictionary<(string LevelSet, int? Order, string Name), List<patch_AreaData>>(Areas.Count);
++            for (int i = 0; i < Areas.Count; i++) {
++                patch_AreaData area = Areas[i];
++                ParseName(area.Mode[0].Path, out int? o, out _, out string n);
++                var key = (area.LevelSet, o, n);
++                if (!parsedByKey.TryGetValue(key, out List<patch_AreaData> bucket))
++                    parsedByKey[key] = bucket = new List<patch_AreaData>(2);
++                bucket.Add(area);
++            }
++
++            HashSet<patch_AreaData> removedAreas = new HashSet<patch_AreaData>();
+             for (int i = 0; i < Areas.Count; i++) {
+                 patch_AreaData area = Areas[i];
+                 string path = area.Mode[0].Path;
+-                int otherIndex = Areas.FindIndex(other => other.Mode.Any(otherMode => otherMode?.Path == path));
+-                if (otherIndex != -1 && otherIndex != i) {
+-                    Areas.RemoveAt(i);
+-                    i--;
+-                    continue;
++                if (path != null && modePathOwner.TryGetValue(path, out patch_AreaData owner)) {
++                    if (owner != area && !removedAreas.Contains(owner)) {
++                        removedAreas.Add(area);
++                        Areas.RemoveAt(i);
++                        i--;
++                        continue;
++                    }
++                    if (removedAreas.Contains(owner)) {
++                        bool ownedElsewhere = false;
++                        for (int k = 0; k < Areas.Count; k++) {
++                            if (k == i) continue;
++                            patch_ModeProperties[] ms = Areas[k].Mode;
++                            for (int m = 0; m < ms.Length; m++) {
++                                if (ms[m]?.Path == path) { ownedElsewhere = true; break; }
++                            }
++                            if (ownedElsewhere) break;
++                        }
++                        if (ownedElsewhere) {
++                            removedAreas.Add(area);
++                            Areas.RemoveAt(i);
++                            i--;
++                            continue;
++                        }
++                    }
+                 }
+ 
+                 ParseName(path, out int? order, out AreaMode side, out string name);
+ 
+                 // Also check for .bins possibly belonging to A side .bins by their path and lack of existing modes.
+-                for (int ii = 0; ii < Areas.Count; ii++) {
+-                    patch_AreaData other = Areas[ii];
+-                    ParseName(other.Mode[0].Path, out int? otherOrder, out AreaMode otherSide, out string otherName);
+-
+-                    if (area.LevelSet == other.LevelSet && order == otherOrder && name == otherName && side != otherSide &&
+-                        !other.HasMode(side)) {
+-                        if (other.Mode[(int) side] == null)
+-                            other.Mode[(int) side] = new patch_ModeProperties {
+-                                Inventory = PlayerInventory.Default,
+-                                AudioState = new AudioState(SFX.music_city, SFX.env_amb_00_main)
+-                            };
+-                        other.Mode[(int) side].Path = path;
+-                        Areas.RemoveAt(i);
+-                        i--;
+-                        break;
++                if (parsedByKey.TryGetValue((area.LevelSet, order, name), out List<patch_AreaData> candidates)) {
++                    for (int c = 0; c < candidates.Count; c++) {
++                        patch_AreaData other = candidates[c];
++                        if (other == area || removedAreas.Contains(other))
++                            continue;
++                        ParseName(other.Mode[0].Path, out _, out AreaMode otherSide, out _);
++                        if (side != otherSide && !other.HasMode(side)) {
++                            if (other.Mode[(int) side] == null)
++                                other.Mode[(int) side] = new patch_ModeProperties {
++                                    Inventory = PlayerInventory.Default,
++                                    AudioState = new AudioState(SFX.music_city, SFX.env_amb_00_main)
++                                };
++                            other.Mode[(int) side].Path = path;
++                            removedAreas.Add(area);
++                            Areas.RemoveAt(i);
++                            i--;
++                            break;
++                        }
+                     }
                  }
              }
  
@@ -4211,8 +5602,72 @@ index b79eeed0c29c4dd294781414cf8ffc205a63fa12..8571d9831b214e76e0147dad71d73ce2
              if (Everest.Flags.IsHeadless) {
                  return new EventDescription(IntPtr.Zero);
              }
+diff --git a/Celeste.Mod.mm/Patches/BinaryPacker.cs b/Celeste.Mod.mm/Patches/BinaryPacker.cs
+index 2a638260def491f7ba256b1a62102bbc96329d87..a0ae0fc53fba764e06d0eeb719e929836cd262bb 100644
+--- a/Celeste.Mod.mm/Patches/BinaryPacker.cs
++++ b/Celeste.Mod.mm/Patches/BinaryPacker.cs
+@@ -93,16 +93,30 @@ namespace Celeste {
+         private static byte[] _runLengthEncodedBuffer;
+ 
+         public class Element : BinaryPacker.Element {
++            private static bool HasUpperOrNonAscii(string name) {
++                for (int i = 0; i < name.Length; i++) {
++                    char c = name[i];
++                    if ((uint) (c - 'A') <= ('Z' - 'A') || c > 127)
++                        return true;
++                }
++                return false;
++            }
++
+             public extern bool orig_HasAttr(string name);
+-            public new bool HasAttr(string name)
+-                => orig_HasAttr(name) || orig_HasAttr(name.ToLowerInvariant());
++            public new bool HasAttr(string name) {
++                if (Attributes is not { } attributes)
++                    return false;
++                if (attributes.ContainsKey(name))
++                    return true;
++                return HasUpperOrNonAscii(name) && attributes.ContainsKey(name.ToLowerInvariant());
++            }
+ 
+             [MonoModReplace] // implement case-insensitivity
+             public new string Attr(string name, string defaultValue = "") {
+                 if (!AttrCore(name, out object stored))
+                     return defaultValue;
+ 
+-                return stored.ToString();
++                return stored is string s ? s : stored.ToString();
+             }
+ 
+             [MonoModReplace] // implement case-insensitivity
+@@ -118,7 +132,13 @@ namespace Celeste {
+                 if (!AttrCore(name, out object stored))
+                     return defaultValue;
+                 
+-                return stored is float f ? f : Convert.ToSingle(stored, CultureInfo.InvariantCulture);
++                return stored switch {
++                    float f => f,
++                    int i => i,
++                    short s => s,
++                    byte b => b,
++                    _ => Convert.ToSingle(stored, CultureInfo.InvariantCulture)
++                };
+             }
+ 
+             /// <summary>
+@@ -134,8 +154,8 @@ namespace Celeste {
+                 if (attributes.TryGetValue(name, out stored)) {
+                     return true;
+                 }
+-                
+-                if (attributes.TryGetValue(name.ToLowerInvariant(), out stored)) {
++
++                if (HasUpperOrNonAscii(name) && attributes.TryGetValue(name.ToLowerInvariant(), out stored)) {
+                     return true;
+                 }
+ 
 diff --git a/Celeste.Mod.mm/Patches/CassetteBlock.cs b/Celeste.Mod.mm/Patches/CassetteBlock.cs
-index ab81ce81d4ff0e6b7ea6ee54ed63bdac9d8b893e..fd0e5ee1712240884badb9538e7c0705b3f08139 100644
+index ab81ce81d4ff0e6b7ea6ee54ed63bdac9d8b893e..cd1881eba2526fd0c1880e2d7b47a420e1ece9d6 100644
 --- a/Celeste.Mod.mm/Patches/CassetteBlock.cs
 +++ b/Celeste.Mod.mm/Patches/CassetteBlock.cs
 @@ -1,4 +1,6 @@
@@ -4310,7 +5765,7 @@ index ab81ce81d4ff0e6b7ea6ee54ed63bdac9d8b893e..fd0e5ee1712240884badb9538e7c0705
 +        /// Meanwhile, only set the scale of those near the screen. The next update, when the scale stays the same, sets all of them.
 +        /// </summary>
 +        private static List<CassetteBlock> _Shown(List<CassetteBlock> group, patch_CassetteBlock leader) {
-+            if (!leader._bouncing || group.Count < 2 || !(leader.Scene is Level level) || level.Camera == null)
++            if (!leader._bouncing || group.Count == 0 || !(leader.Scene is Level level) || level.Camera == null)
 +                return group;
 +
 +            const float margin = 64f;
@@ -4971,21 +6426,32 @@ index 7c82d5f103ed772a5631a4f927778b246bb361cd..a405176729b55f4548aedc100aa05b3d
                              return true;
                      }
 diff --git a/Celeste.Mod.mm/Patches/LevelData.cs b/Celeste.Mod.mm/Patches/LevelData.cs
-index 87e4009d0232f91d9e3a0b0611b75ee06e9f6fbd..26d0804ba9dc846ae5a62ca50f534202e1ccd68f 100644
+index 87e4009d0232f91d9e3a0b0611b75ee06e9f6fbd..0792fa70456a2d2cee8863cf2d094d6dc59d6c28 100644
 --- a/Celeste.Mod.mm/Patches/LevelData.cs
 +++ b/Celeste.Mod.mm/Patches/LevelData.cs
-@@ -46,17 +46,59 @@ namespace Celeste {
+@@ -46,27 +46,88 @@ namespace Celeste {
              }
          }
  
 +        // string.Intern takes a lock shared by the whole process: remember its answers for the few thousand names maps use.
 +        [ThreadStatic]
 +        private static Dictionary<string, string> internedNames;
++        [ThreadStatic]
++        private static string[] internRefKeys;
++        [ThreadStatic]
++        private static string[] internRefVals;
 +
 +        private static string Intern(string name) {
++            string[] rk = internRefKeys ??= new string[256];
++            string[] rv = internRefVals ??= new string[256];
++            int slot = System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(name) & 255;
++            if (ReferenceEquals(rk[slot], name))
++                return rv[slot];
 +            Dictionary<string, string> names = internedNames ??= new Dictionary<string, string>();
 +            if (!names.TryGetValue(name, out string interned))
 +                names[name] = interned = string.Intern(name);
++            rk[slot] = name;
++            rv[slot] = interned;
 +            return interned;
 +        }
 +
@@ -5011,6 +6477,14 @@ index 87e4009d0232f91d9e3a0b0611b75ee06e9f6fbd..26d0804ba9dc846ae5a62ca50f534202
 +            entities[nextEntity++] = null;
 +            return entity;
 +        }
++
++        private static float ToSingle(object value) => value switch {
++            float f => f,
++            int i => i,
++            short s => s,
++            byte b => b,
++            _ => Convert.ToSingle(value, CultureInfo.InvariantCulture)
++        };
 +
          // Optimise the method
          [MonoModReplace]
@@ -5041,7 +6515,28 @@ index 87e4009d0232f91d9e3a0b0611b75ee06e9f6fbd..26d0804ba9dc846ae5a62ca50f534202
                      switch (key)
                      {
                          case "id":
-@@ -82,19 +124,43 @@ namespace Celeste {
+                             entityData.ID = (int) value;
+                             break;
+                         case "x":
+-                            entityData.Position.X = Convert.ToSingle(value, CultureInfo.InvariantCulture);
++                            entityData.Position.X = ToSingle(value);
+                             break;
+                         case "y":
+-                            entityData.Position.Y = Convert.ToSingle(value, CultureInfo.InvariantCulture);
++                            entityData.Position.Y = ToSingle(value);
+                             break;
+                         case "width":
+                             entityData.Width = (int) value;
+@@ -75,26 +136,50 @@ namespace Celeste {
+                             entityData.Height = (int) value;
+                             break;
+                         case "originX":
+-                            entityData.Origin.X = Convert.ToSingle(value, CultureInfo.InvariantCulture);
++                            entityData.Origin.X = ToSingle(value);
+                             break;
+                         case "originY":
+-                            entityData.Origin.Y = Convert.ToSingle(value, CultureInfo.InvariantCulture);
++                            entityData.Origin.Y = ToSingle(value);
                              break;
                          default:
                          {
@@ -5087,6 +6582,18 @@ index 87e4009d0232f91d9e3a0b0611b75ee06e9f6fbd..26d0804ba9dc846ae5a62ca50f534202
              }
  
              if (entity.Children is { Count: > 0 }) {
+@@ -104,9 +189,9 @@ namespace Celeste {
+                     ref var node = ref entityData.Nodes[index];
+ 
+                     if (attributesFromBinary.TryGetValue("x", out object x))
+-                        node.X = Convert.ToSingle(x, CultureInfo.InvariantCulture);
++                        node.X = ToSingle(x);
+                     if (attributesFromBinary.TryGetValue("y", out object y))
+-                        node.Y = Convert.ToSingle(y, CultureInfo.InvariantCulture);
++                        node.Y = ToSingle(y);
+                 }
+             } else {
+                 entityData.Nodes = Array.Empty<Vector2>();
 diff --git a/Celeste.Mod.mm/Patches/LevelEnter.cs b/Celeste.Mod.mm/Patches/LevelEnter.cs
 index ebe264dac770880ce0ca12b291931cf538fd3168..4df1ced2a63d9924cf8b7935eb4e171b2b83a239 100644
 --- a/Celeste.Mod.mm/Patches/LevelEnter.cs
@@ -5254,7 +6761,7 @@ index 8f3c9db4b4b90e42cc394daa267797bade0d54f4..a0e982b22229291c436f5fb0b7c44604
  }
 \ No newline at end of file
 diff --git a/Celeste.Mod.mm/Patches/MapData.cs b/Celeste.Mod.mm/Patches/MapData.cs
-index eaab6bddf7039b7c27ac42f06c859341d4ddc5e3..f27390270164151e5bc93c8a3b8aa120bb3c6d8e 100644
+index eaab6bddf7039b7c27ac42f06c859341d4ddc5e3..1408df4eb856c51aa73be6c85481255a9619e921 100644
 --- a/Celeste.Mod.mm/Patches/MapData.cs
 +++ b/Celeste.Mod.mm/Patches/MapData.cs
 @@ -8,6 +8,9 @@ using MonoMod.Utils;
@@ -5275,7 +6782,7 @@ index eaab6bddf7039b7c27ac42f06c859341d4ddc5e3..f27390270164151e5bc93c8a3b8aa120
              try {
                  orig_Load();
  
-@@ -164,9 +168,66 @@ namespace Celeste {
+@@ -164,9 +168,88 @@ namespace Celeste {
          }
  
          private static BinaryPacker.Element _Process(BinaryPacker.Element root, MapData self) {
@@ -5312,12 +6819,34 @@ index eaab6bddf7039b7c27ac42f06c859341d4ddc5e3..f27390270164151e5bc93c8a3b8aa120
 +            // This creates the registry's shared cache: do it before the other threads need it.
 +            StrawberryRegistry.TrackableContains("strawberry");
 +
++            // Longest-Processing-Time-First (LPT) room order so large rooms start first across workers,
++            // while built[idx] preserves the exact original room order for orig_Load.
++            int[] order = null;
++            if (rooms.Count >= 4) {
++                order = new int[rooms.Count];
++                int[] weights = new int[rooms.Count];
++                for (int r = 0; r < rooms.Count; r++) {
++                    order[r] = r;
++                    int w = 0;
++                    List<BinaryPacker.Element> ch = rooms[r].Children;
++                    if (ch != null) {
++                        for (int c = 0; c < ch.Count; c++) {
++                            int n = ch[c].Children?.Count ?? 0;
++                            if (n > 0) w += n;
++                        }
++                    }
++                    weights[r] = -w;
++                }
++                Array.Sort(weights, order);
++            }
++
 +            object[] built = new object[rooms.Count];
 +            int next = 0;
 +            Parallel.For(0, workers, _ => {
 +                ReuseAttributes = true;
 +                try {
-+                    for (int i; (i = Interlocked.Increment(ref next) - 1) < built.Length;) {
++                    for (int k; (k = Interlocked.Increment(ref next) - 1) < built.Length;) {
++                        int i = order != null ? order[k] : k;
 +                        try {
 +                            built[i] = new LevelData(rooms[i]);
 +                        } catch (Exception e) when (e is not OutOfMemoryException) {
@@ -5345,7 +6874,7 @@ index eaab6bddf7039b7c27ac42f06c859341d4ddc5e3..f27390270164151e5bc93c8a3b8aa120
          }
  
          private BinaryPacker.Element Process(BinaryPacker.Element root) {
-@@ -362,6 +423,9 @@ namespace MonoMod {
+@@ -362,6 +445,9 @@ namespace MonoMod {
              bool corruptedLevelDataFound = false;
              bool binaryPackerFound = false;
              bool strawberriesByCheckpointFound = false;
@@ -5355,7 +6884,7 @@ index eaab6bddf7039b7c27ac42f06c859341d4ddc5e3..f27390270164151e5bc93c8a3b8aa120
  
              bool pop = false;
              Mono.Collections.Generic.Collection<Instruction> instrs = method.Body.Instructions;
-@@ -379,6 +443,12 @@ namespace MonoMod {
+@@ -379,6 +465,12 @@ namespace MonoMod {
                      corruptedLevelDataFound = true;
                  }
  
@@ -5368,7 +6897,7 @@ index eaab6bddf7039b7c27ac42f06c859341d4ddc5e3..f27390270164151e5bc93c8a3b8aa120
                  if (instr.MatchCall("Celeste.BinaryPacker", "FromBinary")) {
                      instri++;
  
-@@ -405,6 +475,9 @@ namespace MonoMod {
+@@ -405,6 +497,9 @@ namespace MonoMod {
              if (!binaryPackerFound) {
                  throw new Exception("No call to BinaryPacker.FromBinary found in " + method.FullName + "!");
              }
@@ -5687,15 +7216,16 @@ index 4965bd82631c1ba3e23be566e1085722679fe56a..4eb9b56d95a092f0bfb25e9db925649a
              
          return into;
 diff --git a/Celeste.Mod.mm/Patches/Monocle/ComponentList.cs b/Celeste.Mod.mm/Patches/Monocle/ComponentList.cs
-index ba1000db3abd83dc3b551eafc8e3a2128cd93a16..23536e07b9d1d53e8a0d45e1de4e3a8632046478 100644
+index ba1000db3abd83dc3b551eafc8e3a2128cd93a16..23535ac8d20e22e866e0f10615fc0a3877b8a44a 100644
 --- a/Celeste.Mod.mm/Patches/Monocle/ComponentList.cs
 +++ b/Celeste.Mod.mm/Patches/Monocle/ComponentList.cs
-@@ -1,9 +1,170 @@
+@@ -1,9 +1,226 @@
 +using Celeste.Mod.Helpers;
  using MonoMod;
 +using System;
  using System.Collections.Generic;
 +using System.Runtime.CompilerServices;
++using System.Runtime.InteropServices;
  
  namespace Monocle {
      class patch_ComponentList {
@@ -5727,7 +7257,10 @@ index ba1000db3abd83dc3b551eafc8e3a2128cd93a16..23536e07b9d1d53e8a0d45e1de4e3a86
 +
 +        // The components which have something to do in Update and in Render, in list order, for one version of the list.
 +        private Component[] updating, rendering;
++        private byte[] renderingKinds;
 +        private int chosenVersion, seenVersion;
++        private ulong typeMask;
++        private int maskVersion;
 +
 +        // Chosen again after a change, but only once the list stays the same from one time to the next.
 +        private bool Choose() {
@@ -5742,6 +7275,7 @@ index ba1000db3abd83dc3b551eafc8e3a2128cd93a16..23536e07b9d1d53e8a0d45e1de4e3a86
 +            }
 +            int count = InertTail == null ? components.Count : ActiveCount();
 +            rendering = ComponentMethods.Select(components, count, false);
++            renderingKinds = ComponentMethods.RenderKinds(rendering);
 +            updating = ComponentMethods.Select(components, count, true);
 +            chosenVersion = version;
 +            return true;
@@ -5793,9 +7327,23 @@ index ba1000db3abd83dc3b551eafc8e3a2128cd93a16..23536e07b9d1d53e8a0d45e1de4e3a86
 +                if (first == all.Length)
 +                    return;
 +                lockMode = LockModes.Error;
-+                for (; first < all.Length; first++)
-+                    if (all[first].Visible)
-+                        all[first].Render();
++                byte[] kinds = renderingKinds;
++                if (kinds != null && ComponentMethods.CullPass && ComponentMethods.CullImages && ComponentMethods.ViewBatch == Draw.SpriteBatch) {
++                    float minX = ComponentMethods.ViewMinX, minY = ComponentMethods.ViewMinY;
++                    float maxX = ComponentMethods.ViewMaxX, maxY = ComponentMethods.ViewMaxY;
++                    for (; first < all.Length; first++) {
++                        Component c = all[first];
++                        if (!c.Visible)
++                            continue;
++                        if (kinds[first] == 1 && ImageOffscreen(Unsafe.As<Image>(c), minX, minY, maxX, maxY))
++                            continue;
++                        c.Render();
++                    }
++                } else {
++                    for (; first < all.Length; first++)
++                        if (all[first].Visible)
++                            all[first].Render();
++                }
 +                if (toAdd.Count == 0 && toRemove.Count == 0)
 +                    lockMode = LockModes.Open;
 +                else
@@ -5833,27 +7381,64 @@ index ba1000db3abd83dc3b551eafc8e3a2128cd93a16..23536e07b9d1d53e8a0d45e1de4e3a86
 +            return chosen != null && chosen.Length != 0 && chosen[0] is { Active: true } ? 1 : 0;
 +        }
 +
++        private static bool ImageOffscreen(Image img, float minX, float minY, float maxX, float maxY) {
++            Entity entity = img.Entity;
++            MTexture tex = img.Texture;
++            if (entity == null || tex == null)
++                return false;
++            ComponentMethods.CheckedComponents++;
++            float w = Math.Max(tex.Width, tex.ClipRect.Width) + Math.Abs(tex.DrawOffset.X);
++            float h = Math.Max(tex.Height, tex.ClipRect.Height) + Math.Abs(tex.DrawOffset.Y);
++            float ox = img.Origin.X, oy = img.Origin.Y;
++            float sx = Math.Abs(img.Scale.X), sy = Math.Abs(img.Scale.Y);
++            float reach = Math.Max(Math.Abs(ox), Math.Abs(w - ox)) * sx + Math.Max(Math.Abs(oy), Math.Abs(h - oy)) * sy + 8f;
++            float px = entity.Position.X + img.Position.X, py = entity.Position.Y + img.Position.Y;
++            if (px + reach < minX || px - reach > maxX || py + reach < minY || py - reach > maxY) {
++                ComponentMethods.CulledComponents++;
++                return true;
++            }
++            return false;
++        }
++
 +        private FirstOfType[] answers;
 +
 +        [MonoModReplace]
 +        public T Get<T>() where T : Component {
 +            List<Component> list = components;
-+            if (list.Count < 4 || !FirstOfType.Usable)
-+                return Search<T>(list);
-+            // The player alone has dozens of components, and mods ask for theirs many times per frame.
-+            int index = TypeIndex<T>.Value, version = FirstOfType.VersionOf(list);
-+            FirstOfType[] known = answers;
-+            if (known != null && known[index & FirstOfType.Slots - 1] is { } answer && answer.Index == index && answer.Version == version && answer.List == list)
-+                return Unsafe.As<T>(answer.Found);
-+            T found = Search<T>(list);
-+            known ??= answers = new FirstOfType[FirstOfType.Slots];
-+            known[index & FirstOfType.Slots - 1] = new FirstOfType { Index = index, Version = version, List = list, Found = found };
-+            return found;
++            int count = list.Count;
++            if (count == 0)
++                return null;
++            if (FirstOfType.Usable) {
++                int version = FirstOfType.VersionOf(list);
++                if (maskVersion != version) {
++                    ulong m = 0;
++                    ReadOnlySpan<Component> span = CollectionsMarshal.AsSpan(list);
++                    for (int i = 0; i < span.Length; i++)
++                        if (span[i] is { } c)
++                            m |= TypeIndex.HierarchyMask(c.GetType());
++                    typeMask = m;
++                    maskVersion = version;
++                }
++                if ((typeMask & TypeIndex<T>.Bit) == 0)
++                    return null;
++                if (count >= 4) {
++                    int index = TypeIndex<T>.Value;
++                    FirstOfType[] known = answers;
++                    if (known != null && known[index & FirstOfType.Slots - 1] is { } answer && answer.Index == index && answer.Version == version && answer.List == list)
++                        return Unsafe.As<T>(answer.Found);
++                    T found = Search<T>(list);
++                    known ??= answers = new FirstOfType[FirstOfType.Slots];
++                    known[index & FirstOfType.Slots - 1] = new FirstOfType { Index = index, Version = version, List = list, Found = found };
++                    return found;
++                }
++            }
++            return Search<T>(list);
 +        }
 +
 +        private static T Search<T>(List<Component> list) where T : Component {
-+            foreach (Component component in list)
-+                if (component is T found)
++            ReadOnlySpan<Component> span = CollectionsMarshal.AsSpan(list);
++            for (int i = 0; i < span.Length; i++)
++                if (span[i] is T found)
 +                    return found;
 +            return null;
 +        }
@@ -5861,7 +7446,7 @@ index ba1000db3abd83dc3b551eafc8e3a2128cd93a16..23536e07b9d1d53e8a0d45e1de4e3a86
          [MonoModIgnore]
          public extern void Remove(IEnumerable<Component> components);
          [MonoModIgnore]
-@@ -14,4 +175,4 @@ namespace Monocle {
+@@ -14,4 +231,4 @@ namespace Monocle {
              Remove(new List<T>(GetAll<T>()));
          }
      }
@@ -6166,7 +7751,7 @@ index 0000000000000000000000000000000000000000..06af30c30f00e28fe58c3a7c9912b170
 +    }
 +}
 diff --git a/Celeste.Mod.mm/Patches/Monocle/TileGrid.cs b/Celeste.Mod.mm/Patches/Monocle/TileGrid.cs
-index 1b5e182a84507c5d5ac756d2e38f47d58066cc54..94f09cc3f2a8e5e18cc5dc8d34261ef478a794e3 100644
+index 1b5e182a84507c5d5ac756d2e38f47d58066cc54..21b24376acf5dc1444c9a29eca0c7d1726525a51 100644
 --- a/Celeste.Mod.mm/Patches/Monocle/TileGrid.cs
 +++ b/Celeste.Mod.mm/Patches/Monocle/TileGrid.cs
 @@ -26,6 +26,11 @@ namespace Monocle {
@@ -6181,7 +7766,7 @@ index 1b5e182a84507c5d5ac756d2e38f47d58066cc54..94f09cc3f2a8e5e18cc5dc8d34261ef4
              for (int i = clippedRenderTiles.Left; i < clippedRenderTiles.Right; i++) {
                  for (int j = clippedRenderTiles.Top; j < clippedRenderTiles.Bottom; j++) {
                      MTexture mtexture = Tiles[i, j];
-@@ -38,5 +43,32 @@ namespace Monocle {
+@@ -38,5 +43,37 @@ namespace Monocle {
                  renderPos.Y = position.Y + clippedRenderTiles.Top * tileHeight;
              }
          }
@@ -6201,8 +7786,13 @@ index 1b5e182a84507c5d5ac756d2e38f47d58066cc54..94f09cc3f2a8e5e18cc5dc8d34261ef4
 +                for (int y = clip.Top; y < bottom;) {
 +                    int sy = y / size, originY = sy * size, end = System.Math.Min(bottom, originY + size);
 +                    MTexture[,] segment = tiles.GetSegment(sx, sy);
++                    if (segment == null) {
++                        at.Y += (end - y) * tileHeight;
++                        y = end;
++                        continue;
++                    }
 +                    for (; y < end; y++) {
-+                        if (segment?[localX, y - originY] is { } texture)
++                        if (segment[localX, y - originY] is { } texture)
 +                            Draw.SpriteBatch.Draw(texture.Texture.Texture, at, texture.ClipRect, color);
 +                        at.Y += tileHeight;
 +                    }
@@ -6936,6 +8526,151 @@ index 15194169715f3b3e1cf8f0f006668eea4c232130..73654a4644ef9408f5756f6a97ef0c41
          private static bool hasCustomSettings(MapMeta meta) {
              return !string.IsNullOrEmpty(meta.Mountain.MountainModelDirectory) || !string.IsNullOrEmpty(meta.Mountain.MountainTextureDirectory)
                  || meta.Mountain.FogColors != null || !string.IsNullOrEmpty(meta.Mountain.StarFogColor) || meta.Mountain.StarStreamColors != null
+diff --git a/Celeste.Mod.mm/Patches/OffscreenEntities.cs b/Celeste.Mod.mm/Patches/OffscreenEntities.cs
+new file mode 100644
+index 0000000000000000000000000000000000000000..c94dcd91f8f5fb0efc10e22f86dd126ea5625ae9
+--- /dev/null
++++ b/Celeste.Mod.mm/Patches/OffscreenEntities.cs
+@@ -0,0 +1,139 @@
++#pragma warning disable CS0649
++using Celeste.Mod.Helpers;
++using Microsoft.Xna.Framework;
++using Mono.Cecil;
++using Mono.Cecil.Cil;
++using Monocle;
++using MonoMod;
++using MonoMod.Cil;
++using MonoMod.Utils;
++using System;
++using System.Collections.Generic;
++using System.Runtime.InteropServices;
++
++namespace Celeste {
++    class patch_DustEdges : DustEdges {
++        [MonoModIgnore]
++        private bool hasDust;
++
++        [MonoModIgnore]
++        [PatchDustEdgesCull]
++        private extern void BeforeRender();
++
++        private bool _AnyDustVisible() {
++            if (Scene is not Level level || level.Camera == null)
++                return true;
++            List<Component> list = Scene.Tracker.GetComponents<DustEdge>();
++            if (list.Count == 0) {
++                hasDust = false;
++                return false;
++            }
++            Camera cam = level.Camera;
++            ReadOnlySpan<Component> span = CollectionsMarshal.AsSpan(list);
++            for (int i = 0; i < span.Length; i++) {
++                Component c = span[i];
++                if (c == null || !c.Visible) continue;
++                Entity e = c.Entity;
++                if (e == null) return true;
++                if (!e.Visible) continue;
++                if (e.Collider is Hitbox hb && hb.Entity == e) {
++                    if (CullHelper.IsRectangleVisible(e.Position.X + hb.Position.X - 64f, e.Position.Y + hb.Position.Y - 64f, hb.Width + 128f, hb.Height + 128f, 0f, cam))
++                        return true;
++                } else {
++                    if (CullHelper.IsRectangleVisible(e.Position.X - 96f, e.Position.Y - 96f, 192f, 192f, 0f, cam))
++                        return true;
++                }
++            }
++            hasDust = false;
++            return false;
++        }
++    }
++
++    class patch_FloatingDebris : FloatingDebris {
++        public patch_FloatingDebris(Vector2 position) : base(position) { }
++
++        [MonoModIgnore]
++        private Vector2 start;
++        [MonoModIgnore]
++        private Vector2 pushOut;
++
++        [MonoModIgnore]
++        [PatchFloatingDebrisCull]
++        public new extern void Update();
++
++        private bool _OffscreenIdle() {
++            return pushOut == Vector2.Zero && Position == start
++                && GetType() == typeof(FloatingDebris)
++                && Scene is Level lv && lv.Camera != null
++                && !CullHelper.IsRectangleVisible(Position.X - 48f, Position.Y - 48f, 96f, 96f, 0f, lv.Camera);
++        }
++    }
++
++    class patch_WallBooster : WallBooster {
++        public patch_WallBooster(Vector2 position, float height, bool left, bool notCoreMode) : base(position, height, left, notCoreMode) { }
++
++        [MonoModIgnore]
++        private SoundSource idleSfx;
++
++        [MonoModIgnore]
++        [PatchWallBoosterCull]
++        public new extern void Update();
++
++        private bool _OffscreenVisuals() {
++            if (GetType() != typeof(WallBooster) || Scene is not Level lv || lv.Camera == null)
++                return false;
++            if (CullHelper.IsRectangleVisible(Position.X - 48f, Position.Y - 48f, 96f, Height + 96f, 0f, lv.Camera))
++                return false;
++            idleSfx?.Update();
++            return true;
++        }
++    }
++}
++
++namespace MonoMod {
++    [MonoModCustomMethodAttribute(nameof(MonoModRules.PatchDustEdgesCull))]
++    class PatchDustEdgesCullAttribute : Attribute { }
++
++    [MonoModCustomMethodAttribute(nameof(MonoModRules.PatchFloatingDebrisCull))]
++    class PatchFloatingDebrisCullAttribute : Attribute { }
++
++    [MonoModCustomMethodAttribute(nameof(MonoModRules.PatchWallBoosterCull))]
++    class PatchWallBoosterCullAttribute : Attribute { }
++
++    static partial class MonoModRules {
++        public static void PatchDustEdgesCull(ILContext context, CustomAttribute attrib) {
++            MethodDefinition m_any = context.Method.DeclaringType.FindMethod("System.Boolean _AnyDustVisible()");
++            ILCursor cursor = new(context);
++            Instruction start = cursor.Next;
++            cursor.Emit(OpCodes.Ldarg_0);
++            cursor.Emit(OpCodes.Call, m_any);
++            cursor.Emit(OpCodes.Brtrue, start);
++            cursor.Emit(OpCodes.Ret);
++        }
++
++        public static void PatchFloatingDebrisCull(ILContext context, CustomAttribute attrib) {
++            MethodDefinition m_skip = context.Method.DeclaringType.FindMethod("System.Boolean _OffscreenIdle()");
++            ILCursor cursor = new(context);
++            Instruction start = cursor.Next;
++            cursor.Emit(OpCodes.Ldarg_0);
++            cursor.Emit(OpCodes.Call, m_skip);
++            cursor.Emit(OpCodes.Brfalse, start);
++            cursor.Emit(OpCodes.Ret);
++        }
++
++        public static void PatchWallBoosterCull(ILContext context, CustomAttribute attrib) {
++            MethodDefinition m_skip = context.Method.DeclaringType.FindMethod("System.Boolean _OffscreenVisuals()");
++            ILCursor cursor = new(context);
++            // Insert check right before `call Monocle.Entity::Update()` (after PositionIdleSfx and Transitioning check).
++            if (cursor.TryGotoNext(MoveType.Before,
++                instr => instr.MatchLdarg(0),
++                instr => instr.MatchCall("Monocle.Entity", "Update"))) {
++                Instruction callBase = cursor.Next;
++                cursor.Emit(OpCodes.Ldarg_0);
++                cursor.Emit(OpCodes.Call, m_skip);
++                cursor.Emit(OpCodes.Brfalse, callBase);
++                cursor.Emit(OpCodes.Ret);
++            }
++        }
++    }
++}
 diff --git a/Celeste.Mod.mm/Patches/OuiFileSelect.cs b/Celeste.Mod.mm/Patches/OuiFileSelect.cs
 index c94ef0506bd9b8b19fa55d69e27a5ffc3eae035b..6c361c3f18f3a052ce0b02514e3e5266aa5419ec 100755
 --- a/Celeste.Mod.mm/Patches/OuiFileSelect.cs
@@ -6981,7 +8716,7 @@ index 0b1667d917df4beb37fcbeeb275c89f7ca31ea16..ed739e914f2b0c6e7aa28a9210f399d1
          [PatchTotalHeartGemCSidePostcard] // except for replacing TotalHeartGems with TotalHeartGemsInVanilla through MonoModRules
          [PatchCSidePostcardText] // and checking for a custom C-side unlock postcard through MonoModRules
 diff --git a/Celeste.Mod.mm/Patches/ReflectionTentacles.cs b/Celeste.Mod.mm/Patches/ReflectionTentacles.cs
-index d6b636cf2a594ce54936dc9f153ef82efc829708..8abcae87f0351a23a82e694bbfdb4cb4b9c2e92a 100644
+index d6b636cf2a594ce54936dc9f153ef82efc829708..82cb9150cd0055f3d4895a1bf6e6467946064c8a 100644
 --- a/Celeste.Mod.mm/Patches/ReflectionTentacles.cs
 +++ b/Celeste.Mod.mm/Patches/ReflectionTentacles.cs
 @@ -4,7 +4,14 @@ using Microsoft.Xna.Framework.Graphics;
@@ -6999,7 +8734,7 @@ index d6b636cf2a594ce54936dc9f153ef82efc829708..8abcae87f0351a23a82e694bbfdb4cb4
  
  namespace Celeste {
      public class patch_ReflectionTentacles : ReflectionTentacles {
-@@ -36,6 +43,83 @@ namespace Celeste {
+@@ -36,6 +43,88 @@ namespace Celeste {
          [MonoModIgnore]
          private VertexPositionColorTexture[] vertices;
  
@@ -7039,10 +8774,10 @@ index d6b636cf2a594ce54936dc9f153ef82efc829708..8abcae87f0351a23a82e694bbfdb4cb4
 +        }
 +
 +        private bool _Ready() {
-+            if (!_stale)
-+                return true;
 +            if (!_MayShow())
 +                return false;
++            if (!_stale)
++                return true;
 +            _now = true;
 +            try {
 +                UpdateVertices();
@@ -7053,13 +8788,18 @@ index d6b636cf2a594ce54936dc9f153ef82efc829708..8abcae87f0351a23a82e694bbfdb4cb4
 +            return true;
 +        }
 +
++        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
++        private bool _TentacleVisible(int i) {
++            // 240 pixels back, its length and the easing forward, the waves on each side.
++            Vector2 from = tentacles[i].Position - outwards * 240f, to = tentacles[i].Position + outwards * (tentacles[i].Length + 60f);
++            float side = tentacles[i].Width + 60f;
++            return !Offscreen.Misses(Draw.SpriteBatch, Math.Min(from.X, to.X) - side, Math.Min(from.Y, to.Y) - side,
++                Math.Abs(to.X - from.X) + side * 2f, Math.Abs(to.Y - from.Y) + side * 2f);
++        }
++
 +        private bool _MayShow() {
 +            for (int i = 0; i < tentacleCount; i++) {
-+                // 240 pixels back, its length and the easing forward, the waves on each side.
-+                Vector2 from = tentacles[i].Position - outwards * 240f, to = tentacles[i].Position + outwards * (tentacles[i].Length + 60f);
-+                float side = tentacles[i].Width + 60f;
-+                if (!Offscreen.Misses(Draw.SpriteBatch, Math.Min(from.X, to.X) - side, Math.Min(from.Y, to.Y) - side,
-+                    Math.Abs(to.X - from.X) + side * 2f, Math.Abs(to.Y - from.Y) + side * 2f))
++                if (_TentacleVisible(i))
 +                    return true;
 +            }
 +            return false;
@@ -7083,7 +8823,7 @@ index d6b636cf2a594ce54936dc9f153ef82efc829708..8abcae87f0351a23a82e694bbfdb4cb4
          // patch the method to significantly improve performance
          [MonoModReplace]
          private unsafe void Quad(ref int n, Vector2 a, Vector2 b, Vector2 c, Vector2 d, MTexture subtexture) {
-@@ -93,3 +177,34 @@ namespace Celeste {
+@@ -93,3 +182,61 @@ namespace Celeste {
          }
      }
  }
@@ -7106,6 +8846,33 @@ index d6b636cf2a594ce54936dc9f153ef82efc829708..8abcae87f0351a23a82e694bbfdb4cb4
 +                MethodDefinition m_Power = context.Method.DeclaringType.FindMethod("System.Double _Power(System.Double,System.Double)");
 +                cursor.GotoNext(instr => instr.MatchCall("System.Math", "Pow"));
 +                cursor.Next.Operand = m_Power;
++
++                // Per-tentacle frustum culling inside UpdateVertices: skip off-screen tentacles inside wide strips.
++                cursor.Index = 0;
++                MethodDefinition m_TentacleVisible = context.Method.DeclaringType.FindMethod("System.Boolean _TentacleVisible(System.Int32)");
++                Instruction loopEnd = null;
++                if (cursor.TryGotoNext(MoveType.After,
++                    instr => instr.MatchLdcI4(0),
++                    instr => instr.MatchStloc(2),
++                    instr => instr.MatchBr(out _))) {
++                    Instruction bodyStart = cursor.Next;
++                    ILCursor endCur = new ILCursor(context);
++                    endCur.Index = context.Instrs.Count - 1;
++                    if (endCur.TryGotoPrev(MoveType.Before,
++                        instr => instr.MatchLdloc(2),
++                        instr => instr.MatchLdcI4(1),
++                        instr => instr.MatchAdd(),
++                        instr => instr.MatchStloc(2))) {
++                        loopEnd = endCur.Next;
++                    }
++                    if (bodyStart != null && loopEnd != null && m_TentacleVisible != null) {
++                        cursor.Goto(bodyStart, MoveType.AfterLabel);
++                        cursor.Emit(OpCodes.Ldarg_0);
++                        cursor.Emit(OpCodes.Ldloc_2);
++                        cursor.Emit(OpCodes.Call, m_TentacleVisible);
++                        cursor.Emit(OpCodes.Brfalse, loopEnd);
++                    }
++                }
 +                cursor.Index = 0;
 +            }
 +
@@ -7183,6 +8950,50 @@ index e831f64074c838db91317b8b4af98bb7ff283a5d..bd2db32125b5d66e2e1d08c69cfc5107
          #region Legacy Input
  
          [MonoModLinkFrom("Microsoft.Xna.Framework.Input.Keys Celeste.Settings::Left")]
+diff --git a/Celeste.Mod.mm/Patches/Solid.cs b/Celeste.Mod.mm/Patches/Solid.cs
+index 53c3d1502a928f7721949555d47f8c8843bcc9e6..54e34dc6ba4d2be68a7770bee94646f6a9381f26 100644
+--- a/Celeste.Mod.mm/Patches/Solid.cs
++++ b/Celeste.Mod.mm/Patches/Solid.cs
+@@ -1,4 +1,5 @@
+-﻿using Mono.Cecil;
++﻿using Microsoft.Xna.Framework;
++using Mono.Cecil;
+ using Mono.Cecil.Cil;
+ using Monocle;
+ using MonoMod;
+@@ -8,22 +9,24 @@ using MonoMod.Utils;
+ using System;
+ 
+ namespace Celeste {
+-    internal class patch_Solid {
++    internal class patch_Solid : Solid {
++        public patch_Solid(Vector2 position, float width, float height, bool safe) : base(position, width, height, safe) { }
++
+         [MonoModIgnore]
+         [PatchSolidAwake]
+-        public extern void Awake(Scene scene);
+-        
++        public new extern void Awake(Scene scene);
++
+         [MonoModIgnore]
+         [ForceNoInlining]
+-        public extern bool HasPlayerClimbing();
+-        
++        public new extern bool HasPlayerClimbing();
++
+         [MonoModIgnore]
+         [ForceNoInlining]
+-        public extern bool HasPlayerOnTop();
+-        
++        public new extern bool HasPlayerOnTop();
++
+         [MonoModIgnore]
+         [ForceNoInlining]
+-        public extern bool HasPlayerRider();
++        public new extern bool HasPlayerRider();
+     }
+ }
+ 
 diff --git a/Celeste.Mod.mm/Patches/Starfield.cs b/Celeste.Mod.mm/Patches/Starfield.cs
 new file mode 100644
 index 0000000000000000000000000000000000000000..b07181ad44ea542cc91fc3f77cbc580ef1246feb
