@@ -228,6 +228,7 @@ Each was measured, then removed.
 - Direct-mapped string-reference cache on `Session.GetFlag(string)` (using `.NET 10` `HashSet` `(_version, _count, _freeCount)`): 67 % hit rate (97,510 of 144,587 in 10 s), ~240 calls/update (< 0.005 ms/update).
 - SoA `baseReach` + ARM64 NEON `Vector128<float>` decal culling in `BusyEntities.DrawnMost`: < 0.05 ms/frame, within run-to-run noise.
 - Far-actor shortcut on `Solid.MoveHExact`/`MoveVExact`: verified on PC (1,000 randomized moves, 0 mismatches), but disabled in practice on Strawberry Jam because both `CommunalHelper` and `EeveeHelper` install IL hooks on `Solid.MoveHExact` and `Solid.MoveVExact`.
+- AOT-precompiling the 7 managed `crossgen2` DLLs (`ILCompiler.*.dll`, `crossgen2.dll`) for on-Switch Everest updates: 0.0 s gain on Switch (`18.7 s` before and after on 3 cores) because compile time is dominated by native C++ `libclrjit`, while adding ~3.2 MB uncompressed to the engine. Removed.
 
 ## What is left
 
