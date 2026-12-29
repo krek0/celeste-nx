@@ -74,7 +74,7 @@ static void loading_poll_input(void) {
     }
 }
 
-extern void BootCacheStop(void);
+extern void BootCacheStop(void), BootCacheDiscard(void);
 void CelesteLoadingStop(void);
 
 static u32 now_ms(void) { return (u32)(armTicksToNs(armGetSystemTick() - origin) / 1000000); }
@@ -324,7 +324,7 @@ static void handle_live_pack_switch(void) {
     int current = PacksSelected();
     int chosen = run_picker_loop(current);
     if (chosen != current) {
-        BootCacheStop();
+        BootCacheDiscard();
         PacksSelect(chosen);
         load_times();
         mutexLock(&lock);
@@ -414,7 +414,7 @@ void CelesteLoadingStep(const char *key, const char *new_stage, const char *new_
     mutexUnlock(&lock);
 }
 // Everything is loaded: full bar, and remember the times for the next start.
-extern void BootCacheStop(void);
+extern void BootCacheStop(void), BootCacheDiscard(void);
 void CelesteLoadingWaitConfirm(void) {
     loading_init_input();
     padUpdate(&loading_pad);

@@ -1267,6 +1267,21 @@ static void finish(void *unused) {
     }
     free(text); free(used); free(old_list); old_list = NULL; free(plan); plan = NULL;
 }
+// Profile switched before loading finished: stop readers and release prefetched data without overwriting boot-list.txt.
+void BootCacheDiscard(void) {
+    if (!installed || !active) return;
+    mutexLock(&lock); active = false; stopping = true; condvarWakeAll(&changed); mutexUnlock(&lock);
+    for (int i = 0; i < 2; i++) if (started[i]) { threadWaitForExit(&readers[i]); threadClose(&readers[i]); started[i] = false; }
+    mutexLock(&lock);
+    for (unsigned b = 0; b < BUCKETS; b++) for (Entry *e = buckets[b]; e; e = e->chain) {
+        if (e->state != LOADING) e->state = GONE;
+        release_locked(e);
+    }
+    hand_back_locked(true);
+    finished = true;
+    mutexUnlock(&lock);
+    free(old_list); old_list = NULL; free(plan); plan = NULL;
+}
 // The loading screen is over: from now on everything goes to the driver. The rest is done aside.
 void BootCacheStop(void) {
     if (!installed || !active) return;

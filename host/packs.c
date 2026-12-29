@@ -124,6 +124,13 @@ bool PacksNeedsChoice(void) { return needs_choice; }
 const char *PacksName(int index) { return (index >= 0 && index < pack_count) ? packs[index].name : ""; }
 const char *PacksLabel(int index) { return (index >= 0 && index < pack_count) ? packs[index].label : ""; }
 
+const char *CelesteActiveProfile(void) {
+    if (pack_count <= 0 || selected < 0 || selected >= pack_count) return "";
+    if (packs[selected].kind == PACK_FOLDER) return packs[selected].name;
+    if (packs[selected].kind == PACK_VANILLA) return "__vanilla__";
+    return "";
+}
+
 void PacksSelect(int index) {
     if (pack_count <= 0) return;
     if (index < 0 || index >= pack_count) index = 0;

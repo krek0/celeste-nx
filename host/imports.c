@@ -37,6 +37,7 @@ extern bool LoadingStart(u64);
 extern int CelesteLoadingActive(void);
 extern void CelesteLoadingStop(void), CelesteLoadingDone(void), CelesteLoadingWaitConfirm(void);
 extern void CelesteLoadingStep(const char*, const char*, const char*);
+extern const char *CelesteActiveProfile(void);
 extern int CelesteLoadingDraw(unsigned char*, int);
 // src/coreclr/vm/tieredcompilation.cpp, in patches/coreclr.patch
 extern int CelesteHotMethods(void **methods, int start, int max);
@@ -119,7 +120,7 @@ void* HostResolvePInvoke(const char *library,const char *entry){
         EXPORT(coreclr_libnx_get_jit);EXPORT(coreclr_libnx_jit_get_compile_callback);EXPORT(coreclr_libnx_jit_set_compile_callback);
         EXPORT(coreclr_libnx_memory_granularity);EXPORT(coreclr_libnx_memory_allocate);EXPORT(coreclr_libnx_memory_free);
         EXPORT(coreclr_libnx_memory_readable);EXPORT(coreclr_libnx_memory_patch);EXPORT(monomod_libnx_exception_helper);
-        EXPORT(CelesteHotMethods);EXPORT(CelesteOptimizeEarly);EXPORT(CelesteBetterCompilations);EXPORT(CelesteSetLoadBoost);EXPORT(CelesteHandheld);EXPORT(CelesteNativeMemory);EXPORT(CelesteNativeFree);EXPORT(CelesteNativeLargest);EXPORT(CelesteLoadingStep);EXPORT(CelesteLoadingDone);EXPORT(CelesteLoadingWaitConfirm);EXPORT(CelesteLoadingDraw);
+        EXPORT(CelesteHotMethods);EXPORT(CelesteOptimizeEarly);EXPORT(CelesteBetterCompilations);EXPORT(CelesteSetLoadBoost);EXPORT(CelesteHandheld);EXPORT(CelesteNativeMemory);EXPORT(CelesteNativeFree);EXPORT(CelesteNativeLargest);EXPORT(CelesteLoadingStep);EXPORT(CelesteLoadingDone);EXPORT(CelesteLoadingWaitConfirm);EXPORT(CelesteLoadingDraw);EXPORT(CelesteActiveProfile);
         EXPORT(CelesteRefusedCompilations);EXPORT(CelesteFirstMethods);EXPORT(CelestePrepareMethods);EXPORT(CelesteHeapTypes);
         EXPORT(HostStartAgain);EXPORT(HostCanAutoRestart);EXPORT(HostUpdaterExit);EXPORT(SWITCH_KeyboardClosed);EXPORT(CelesteTlsOpen);EXPORT(CelesteTlsClose);EXPORT(CelesteTlsEnd);EXPORT(CelesteTlsReason);EXPORT(CelesteTlsHandshake);
         EXPORT(CelesteTlsWrong);EXPORT(CelesteTlsTake);EXPORT(CelesteTlsWrite);EXPORT(CelesteTlsRead);EXPORT(CelesteTlsAbout);
