@@ -22,7 +22,7 @@ static void ensure_lock(void) { if (!lock_ready) { mutexInit(&lock); lock_ready 
 static Step known[STEPS], seen[STEPS];
 static unsigned known_count, seen_count, known_at;
 static u64 origin, step_start;
-static float shown;            // 0..1, never goes back
+static float shown, manual_pct = -1.f; // 0..1, never goes back
 static bool finished;
 static char stage[64] = "Starting Celeste", detail[96] = "";
 static char times_path[384] = "";
@@ -110,7 +110,9 @@ static unsigned rounded(int x, int y, int left, int right) {
 static void advance(void) {
     float target;
     if (finished) { shown = 1; return; }
-    if (known_count > 1) {
+    if (manual_pct >= 0.f) {
+        target = manual_pct;
+    } else if (known_count > 1) {
         u32 total = known[known_count - 1].ms, from = known[known_at].ms;
         u32 to = known_at + 1 < known_count ? known[known_at + 1].ms : total;
         // Between two steps move at the usual pace, and wait just short of the next one.
@@ -406,7 +408,12 @@ void CelesteLoadingStep(const char *key, const char *new_stage, const char *new_
     u32 now = now_ms();
     if (new_stage) snprintf(stage, sizeof(stage), "%s", new_stage);
     if (new_detail) snprintf(detail, sizeof(detail), "%s", new_detail);
-    if (key && !finished) {
+    if (key && !strncmp(key, "pct:", 4)) {
+        float p = strtof(key + 4, NULL);
+        if (p < 0.f) p = 0.f;
+        if (p > 0.99f) p = 0.99f;
+        manual_pct = p;
+    } else if (key && !finished) {
         if (seen_count < STEPS) { seen[seen_count].ms = now; snprintf(seen[seen_count++].key, sizeof(seen[0].key), "%s", key); }
         for (unsigned i = known_at + 1; i < known_count; i++)
             if (!strcmp(known[i].key, key)) { known_at = i; step_start = now; break; }
@@ -418,10 +425,15 @@ extern void BootCacheStop(void), BootCacheDiscard(void);
 void CelesteLoadingWaitConfirm(void) {
     loading_init_input();
     padUpdate(&loading_pad);
+    HidTouchScreenState touch = {0};
+    hidGetTouchScreenStates(&touch, 1);
+    bool was_touch = touch.count > 0;
     while (appletMainLoop()) {
         padUpdate(&loading_pad);
-        u64 down = padGetButtonsDown(&loading_pad);
-        if (down & (HidNpadButton_A | HidNpadButton_B | HidNpadButton_Plus)) break;
+        if (padGetButtonsDown(&loading_pad) != 0) break;
+        hidGetTouchScreenStates(&touch, 1);
+        if (touch.count > 0 && !was_touch) break;
+        was_touch = touch.count > 0;
         svcSleepThread(16000000);
     }
 }
@@ -432,6 +444,7 @@ void CelesteLoadingDone(void) {
     LoadingMusicEnd();
     CelesteLoadingStep("done", NULL, "");
     mutexLock(&lock); finished = true; mutexUnlock(&lock);
+    if (seen_count == 0) return;
     FILE *f = fopen(get_times_path(), "w");
     if (!f) return;
     fprintf(f, "0 start\n");

@@ -983,9 +983,14 @@ static int front_chdir(struct _reent *r, const char *path) {
 
 // The driver's positioned read only knows its own table (linked with --wrap).
 extern ssize_t __real_fsdevPread(int fd, void *out, size_t size, off_t offset);
+extern const devoptab_t *UpdaterIoDevoptab(void) __attribute__((weak));
+extern ssize_t UpdaterIoPread(struct _reent *r, void *fd, void *out, size_t size, off_t offset) __attribute__((weak));
 ssize_t __wrap_fsdevPread(int fd, void *out, size_t size, off_t offset) {
     __handle *handle = __get_handle(fd);
-    if (!handle || !handle->fileStruct || devoptab_list[handle->device] != &front) return __real_fsdevPread(fd, out, size, offset);
+    if (!handle || !handle->fileStruct) return __real_fsdevPread(fd, out, size, offset);
+    if (UpdaterIoDevoptab && UpdaterIoPread && UpdaterIoDevoptab() && devoptab_list[handle->device] == UpdaterIoDevoptab())
+        return UpdaterIoPread(__getreent(), handle->fileStruct, out, size, offset);
+    if (devoptab_list[handle->device] != &front) return __real_fsdevPread(fd, out, size, offset);
     if (offset < 0 || size > SSIZE_MAX || (u64)size > (u64)(INT64_MAX - offset)) { errno = EINVAL; return -1; }
     if (!out && size) { errno = EFAULT; return -1; }
     File *file = handle->fileStruct;

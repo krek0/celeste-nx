@@ -93,20 +93,28 @@ static bool updater_mode = false;
 const char *HostEntryAssembly(void) { return updater_mode ? "system/SwitchUpdater.dll" : NULL; }
 
 extern void CelesteUsualSpeed(void);
+extern void LoadingMusicWait(void);
+extern void UpdaterIoStart(void);
+extern void UpdaterIoStats(void);
 int HostCanAutoRestart(void) {
     if (envHasNextLoad()) return 0;
     u64 self = 0;
     svcGetInfo(&self, InfoType_ProgramId, CUR_PROCESS_HANDLE, 0);
     return (self >> 56) != 0x01 ? 1 : 0;
 }
-void HostUpdaterExit(void) {
+void HostUpdaterExit(int restart) {
+    UpdaterIoStats();
+    LoadingMusicWait();
     CelesteLoadingStop();
     CelesteUsualSpeed();
     fflush(NULL);
-    if (HostCanAutoRestart()) {
-        appletRestartProgram(NULL, 0);
+    if (restart && !envHasNextLoad()) {
+        u64 self = 0;
+        svcGetInfo(&self, InfoType_ProgramId, CUR_PROCESS_HANDLE, 0);
+        if ((self >> 56) != 0x01) {
+            appletRestartProgram(NULL, 0);
+        }
     }
-    svcExitProcess();
 }
 // The same library has several names: SDL2, SDL2.dll, libSDL2-2.0.so.0.
 static bool same(const char *asked,const char *name) {
@@ -180,7 +188,9 @@ int HostConfigureApplication(void) {
             printf("HOST update-everest.flag detected: entering SwitchUpdater mode\n");
         }
     }
-    if (!updater_mode) {
+    if (updater_mode) {
+        UpdaterIoStart();
+    } else {
         atexit(run_start_again);
         PacksScan();
         LoadingChoosePack(application_start);

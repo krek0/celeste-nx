@@ -9,7 +9,7 @@
 
 enum { BUFFERS = 4, FRAMES = 24000, BYTES = FRAMES * 4, CHUNK = 1 << 20 };
 static Thread thread;
-static bool ending, active;
+static bool ending, active, started;
 // For SDL_switchaudio.c: this output is taken until the last note is gone.
 int CelesteLoadingMusicActive(void) { return __atomic_load_n(&active, __ATOMIC_ACQUIRE); }
 
@@ -101,6 +101,15 @@ void LoadingMusicStart(void) {
     Result r = threadCreate(&thread, play, NULL, NULL, 0x8000, 0x2b, -2);
     if (R_FAILED(r)) r = threadCreate(&thread, play, NULL, NULL, 0x8000, 0x2c, -2);
     if (R_SUCCEEDED(r)) r = threadStart(&thread);
-    if (R_FAILED(r)) __atomic_store_n(&active, false, __ATOMIC_RELEASE);
+    if (R_SUCCEEDED(r)) started = true;
+    else __atomic_store_n(&active, false, __ATOMIC_RELEASE);
 }
 void LoadingMusicEnd(void) { __atomic_store_n(&ending, true, __ATOMIC_RELEASE); }
+void LoadingMusicWait(void) {
+    __atomic_store_n(&ending, true, __ATOMIC_RELEASE);
+    if (started) {
+        threadWaitForExit(&thread);
+        threadClose(&thread);
+        started = false;
+    }
+}

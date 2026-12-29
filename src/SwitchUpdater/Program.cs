@@ -20,7 +20,7 @@ internal static class Program {
     private static extern int HostCanAutoRestart();
 
     [DllImport("__Internal")]
-    private static extern void HostUpdaterExit();
+    private static extern void HostUpdaterExit(int restart);
 
     private static void Step(string key, string stage, string detail) {
         Console.WriteLine($"UPDATER [{key}] {stage}: {detail}");
@@ -53,12 +53,13 @@ internal static class Program {
                 patchedCeleste = Path.Combine(workDir, "Celeste.dll");
                 File.Copy(Path.Combine(baseDir, "Celeste.dll"), patchedCeleste, true);
             } else {
-                Step("init", "Updating Everest", "Checking files...");
+                Step("pct:0.05", "Updating Everest", "Checking files...");
                 if (!File.Exists(origExe))
                     throw new FileNotFoundException("Missing system/orig/Celeste.exe (reinstall with PC app once to enable autonomous Everest updates).");
                 if (!Directory.Exists(installerDir) || !File.Exists(Path.Combine(installerDir, "MiniInstaller.dll")))
                     throw new DirectoryNotFoundException("Missing system/update-installer/MiniInstaller.dll.");
 
+                var copySw = Stopwatch.StartNew();
                 CopyDir(installerDir, workDir);
                 File.Copy(origExe, Path.Combine(workDir, "Celeste.exe"), true);
                 string fnaSrc = Path.Combine(installerDir, "everest-lib", "FNA.dll");
@@ -66,16 +67,18 @@ internal static class Program {
                 if (!File.Exists(fnaSrc)) fnaSrc = Path.Combine(baseDir, "FNA.dll");
                 if (File.Exists(fnaSrc)) File.Copy(fnaSrc, Path.Combine(workDir, "FNA.dll"), true);
                 Directory.CreateDirectory(Path.Combine(workDir, "Content"));
+                Console.WriteLine($"UPDATER stage files done in {copySw.Elapsed.TotalSeconds:F1}s");
 
                 // 1. Run MiniInstaller in-process
-                Step("patch", "Updating Everest", "Patching Celeste.exe with MiniInstaller...");
-                int miniExit = RunMiniInstaller(workDir);
+                Step("pct:0.15", "Updating Everest", "Patching Celeste.exe with MiniInstaller...");
+                var miniSw = Stopwatch.StartNew();
+                int miniExit = RunMiniInstaller(workDir, sysDir);
                 patchedCeleste = Path.Combine(workDir, "Celeste.dll");
                 patchedHook = Path.Combine(workDir, "MMHOOK_Celeste.dll");
                 if (miniExit != 0 || !File.Exists(patchedCeleste) || !File.Exists(patchedHook))
                     throw new InvalidOperationException($"MiniInstaller failed (exit={miniExit}).");
 
-                Console.WriteLine($"UPDATER MiniInstaller done in {sw.Elapsed.TotalSeconds:F1}s");
+                Console.WriteLine($"UPDATER MiniInstaller done in {miniSw.Elapsed.TotalSeconds:F1}s");
             }
 
             // 2. Run crossgen2 AOT on Celeste.dll only
@@ -83,7 +86,7 @@ internal static class Program {
             string r2rOut = Path.Combine(workDir, "Celeste.r2r.dll");
             string cgDll = Path.Combine(crossgenDir, "crossgen2.dll");
             if (File.Exists(cgDll)) {
-                Step("aot", "Updating Everest", "Compiling Celeste.dll (AOT ARM64)...");
+                Step("pct:0.65", "Updating Everest", "Compiling Celeste.dll (AOT ARM64)...");
                 var cgSw = Stopwatch.StartNew();
                 int cgExit = RunCrossgen2(crossgenDir, patchedCeleste, r2rOut, sysDir, workDir);
                 if (cgExit == 0 && File.Exists(r2rOut)) {
@@ -98,7 +101,7 @@ internal static class Program {
             }
 
             // 3. Install patched binaries
-            Step("install", "Updating Everest", "Installing updated binaries...");
+            Step("pct:0.95", "Updating Everest", "Installing updated binaries...");
             File.Copy(finalCeleste, Path.Combine(baseDir, "Celeste.dll"), true);
             if (!string.IsNullOrEmpty(patchedHook) && File.Exists(patchedHook))
                 File.Copy(patchedHook, Path.Combine(sysDir, "MMHOOK_Celeste.dll"), true);
@@ -116,12 +119,12 @@ internal static class Program {
             try { autoRestart = HostCanAutoRestart() != 0; } catch { }
             if (autoRestart) {
                 Step("done", "Everest Updated!", $"Done in {sw.Elapsed.TotalSeconds:F1}s. Restarting Celeste NX...");
-                Thread.Sleep(1500);
+                Thread.Sleep(1200);
             } else {
-                Step("done", "Everest Updated!", $"Done in {sw.Elapsed.TotalSeconds:F1}s. Press A to exit, then relaunch Celeste NX.");
+                Step("done", "Everest Updated!", $"Done in {sw.Elapsed.TotalSeconds:F1}s. Press any button to continue.");
                 try { CelesteLoadingWaitConfirm(); } catch { Thread.Sleep(3000); }
             }
-            try { HostUpdaterExit(); } catch { }
+            try { HostUpdaterExit(1); } catch { }
             return 0;
         } catch (Exception ex) {
             Console.WriteLine($"UPDATER ERROR: {ex}");
@@ -131,21 +134,24 @@ internal static class Program {
             TryDeleteFile(legacyFlagPath);
             TryDeleteDir(workDir);
             try { File.WriteAllText(resultPath, $"ERROR: {ex.Message}\n"); } catch { }
-            Step("err", "Everest Update Failed", "Backup restored. Press A to exit.");
+            Step("err", "Everest Update Failed", "Backup restored. Press any button to exit.");
             try { CelesteLoadingWaitConfirm(); } catch { Thread.Sleep(3000); }
-            try { HostUpdaterExit(); } catch { }
+            try { HostUpdaterExit(0); } catch { }
             return 1;
         }
     }
 
-    private static int RunMiniInstaller(string workDir) {
+    private static int RunMiniInstaller(string workDir, string sysDir) {
         string prevCwd = Directory.GetCurrentDirectory();
         Directory.SetCurrentDirectory(workDir);
         Environment.SetEnvironmentVariable("MINIINSTALLER_PLATFORM", "Linux");
         Environment.SetEnvironmentVariable("MINIINSTALLER_SKIP_FNA", "1");
         ResolveEventHandler resolver = (_, e) => {
-            string file = Path.Combine(workDir, new AssemblyName(e.Name).Name + ".dll");
-            return File.Exists(file) ? Assembly.LoadFrom(file) : null;
+            string name = new AssemblyName(e.Name).Name + ".dll";
+            string sysFile = Path.Combine(sysDir, name);
+            if (File.Exists(sysFile)) return Assembly.LoadFrom(sysFile);
+            string workFile = Path.Combine(workDir, name);
+            return File.Exists(workFile) ? Assembly.LoadFrom(workFile) : null;
         };
         AppDomain.CurrentDomain.AssemblyResolve += resolver;
         try {
@@ -221,10 +227,23 @@ internal static class Program {
 
     private static void CopyDir(string src, string dst) {
         Directory.CreateDirectory(dst);
-        foreach (string dir in Directory.EnumerateDirectories(src, "*", SearchOption.AllDirectories))
-            Directory.CreateDirectory(Path.Combine(dst, Path.GetRelativePath(src, dir)));
-        foreach (string file in Directory.EnumerateFiles(src, "*", SearchOption.AllDirectories))
-            File.Copy(file, Path.Combine(dst, Path.GetRelativePath(src, file)), true);
+        foreach (string dir in Directory.EnumerateDirectories(src, "*", SearchOption.AllDirectories)) {
+            string rel = Path.GetRelativePath(src, dir);
+            if (rel.StartsWith("piton-apphosts", StringComparison.OrdinalIgnoreCase)) continue;
+            Directory.CreateDirectory(Path.Combine(dst, rel));
+        }
+        foreach (string file in Directory.EnumerateFiles(src, "*", SearchOption.AllDirectories)) {
+            string rel = Path.GetRelativePath(src, file);
+            if (rel.StartsWith("piton-apphosts", StringComparison.OrdinalIgnoreCase)) continue;
+            string name = Path.GetFileName(file);
+            if (name.EndsWith(".xml", StringComparison.OrdinalIgnoreCase) ||
+                name.EndsWith(".pdb", StringComparison.OrdinalIgnoreCase) ||
+                name.Equals("Celeste-icon.png", StringComparison.OrdinalIgnoreCase) ||
+                name.Equals("MonoMod.Patcher", StringComparison.Ordinal) ||
+                name.Equals("MonoMod.RuntimeDetour.HookGen", StringComparison.Ordinal))
+                continue;
+            File.Copy(file, Path.Combine(dst, rel), true);
+        }
     }
 
     private static void TryDeleteFile(string path) { try { if (File.Exists(path)) File.Delete(path); } catch { } }
